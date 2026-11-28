@@ -25,6 +25,11 @@
 #include "ScrcpyClient.h"
 #include "parameters.h"
 
+#ifdef HAVE_LIBAV
+#include "ScrcpyVideoDecoder.h"
+#endif
+
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -560,7 +565,7 @@ void ScrcpyServer::requestVideoReset()
 
 void ScrcpyServer::clientRequestsKeyFrame(ScrcpyClient* client)
 {
-  if (lastIdrValid_ && !lastIdrFrame_.empty() && client->readyForVideo()) {
+  if (lastIdrValid_) {
     if (client->sendH264Frame(stream_.width(), stream_.height(),
                               stream_.spsPps(),
                               lastIdrFrame_.data(), lastIdrFrame_.size(),
@@ -570,6 +575,51 @@ void ScrcpyServer::clientRequestsKeyFrame(ScrcpyClient* client)
   }
   requestVideoReset();
 }
+
+void ScrcpyServer::sendTranscodedVideo(ScrcpyClient* client)
+{
+#ifdef HAVE_LIBAV
+  if (!videoDecoder_ && lastIdrValid_) {
+    decodeVideoFrame(lastIdrFrame_.data(), lastIdrFrame_.size(),
+                     true, lastIdrHasInlineSpsPps_);
+  }
+
+  if (videoDecoder_ && videoDecoder_->framebuffer()) {
+    client->sendTranscodedFrame(videoDecoder_->framebuffer(),
+                               decodedFrameSerial_);
+  } else if (!videoDecoder_) {
+    requestVideoReset();
+  }
+#else
+  (void)client;
+#endif
+}
+
+#ifdef HAVE_LIBAV
+bool ScrcpyServer::decodeVideoFrame(const uint8_t* data, size_t len,
+                                    bool isKeyFrame, bool hasInlineSpsPps)
+{
+  static const std::vector<uint8_t> noConfig;
+  const auto& config = !videoDecoder_ && !hasInlineSpsPps ?
+                       stream_.spsPps() : noConfig;
+
+  try {
+    if (!videoDecoder_) {
+      if (!isKeyFrame || (!hasInlineSpsPps && config.empty()))
+        return false;
+      videoDecoder_.reset(new ScrcpyVideoDecoder(width(), height()));
+    }
+    if (videoDecoder_->decode(data, len, config)) {
+      ++decodedFrameSerial_;
+      return true;
+    }
+  } catch (const std::exception& e) {
+    vlog.error("Could not transcode scrcpy video: %s", e.what());
+    videoDecoder_.reset();
+  }
+  return false;
+}
+#endif
 
 void ScrcpyServer::clientPointerEvent(ScrcpyClient* client,
                                       int x, int y, uint16_t buttonMask)
@@ -678,6 +728,9 @@ void ScrcpyServer::onResize(int newWidth, int newHeight)
   vlog.info("Android display resized to %dx%d", newWidth, newHeight);
   lastIdrValid_ = false;
   lastIdrFrame_.clear();
+#ifdef HAVE_LIBAV
+  videoDecoder_.reset();
+#endif
 
   for (ScrcpyClient* c : clients_)
     c->onDesktopResize(newWidth, newHeight);
@@ -687,6 +740,9 @@ void ScrcpyServer::onConfig(const std::vector<uint8_t>& /*spsPps*/)
 {
   lastIdrValid_ = false;
   lastIdrFrame_.clear();
+#ifdef HAVE_LIBAV
+  videoDecoder_.reset();
+#endif
   vlog.debug("Cached H.264 SPS/PPS config (%u bytes)",
              static_cast<unsigned>(stream_.spsPps().size()));
   for (ScrcpyClient* c : clients_)
@@ -705,10 +761,28 @@ void ScrcpyServer::onFrame(const uint8_t* data, size_t len,
   }
 
   for (ScrcpyClient* c : clients_) {
-    c->sendH264Frame(stream_.width(), stream_.height(),
-                     stream_.spsPps(), data, len,
-                     isKeyFrame, hasInlineSpsPps);
+    if (c->usesH264Video())
+      c->sendH264Frame(width(), height(), stream_.spsPps(), data, len,
+                       isKeyFrame, hasInlineSpsPps);
   }
+
+#ifdef HAVE_LIBAV
+  // Keep decoding between requests so every fallback viewer can use the
+  // latest frame, even if it skipped earlier reference frames.
+  if (std::none_of(clients_.begin(), clients_.end(), [](ScrcpyClient* c) {
+        return c->wantsTranscodedVideo();
+      })) {
+    videoDecoder_.reset();
+    return;
+  }
+
+  if (decodeVideoFrame(data, len, isKeyFrame, hasInlineSpsPps)) {
+    for (ScrcpyClient* c : clients_) {
+      if (!c->usesH264Video())
+        c->sendTranscodedFrame(videoDecoder_->framebuffer(), decodedFrameSerial_);
+    }
+  }
+#endif
 }
 
 void ScrcpyServer::onDeviceClipboard(const std::string& text)

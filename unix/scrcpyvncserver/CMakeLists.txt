@@ -17,6 +17,14 @@ add_library(scrcpyvncserver_core STATIC
 target_include_directories(scrcpyvncserver_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(scrcpyvncserver_core PUBLIC rfbserver rfb network rdr core pthread)
 
+if(HAVE_LIBAV)
+  target_sources(scrcpyvncserver_core PRIVATE ScrcpyVideoDecoder.cxx)
+  target_include_directories(scrcpyvncserver_core SYSTEM PRIVATE
+    ${AVCODEC_INCLUDE_DIRS} ${AVUTIL_INCLUDE_DIRS} ${SWSCALE_INCLUDE_DIRS})
+  target_link_libraries(scrcpyvncserver_core PRIVATE
+    ${AVCODEC_LIBRARIES} ${AVUTIL_LIBRARIES} ${SWSCALE_LIBRARIES})
+endif()
+
 add_executable(scrcpyvncserver
   scrcpyvncserver.cxx
 )

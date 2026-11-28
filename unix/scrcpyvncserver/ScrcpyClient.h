@@ -27,12 +27,17 @@
 #include <string>
 #include <vector>
 
+#include <core/Region.h>
 #include <rfb/SConnection.h>
 
 #include "AdbFileTransfer.h"
 #include "ZeroCopyOutStream.h"
 
 namespace network { class Socket; }
+namespace rfb {
+  class EncodeManager;
+  class PixelBuffer;
+}
 
 class ScrcpyServer;
 
@@ -53,7 +58,9 @@ public:
   void close(const char* reason) override;
   bool accessCheck(rfb::AccessRights ar) const override;
 
-  bool readyForVideo();
+  bool usesH264Video() const;
+  bool wantsTranscodedVideo();
+  void sendTranscodedFrame(const rfb::PixelBuffer* frame, uint64_t frameSerial);
 
   void onDesktopResize(int width, int height);
   void onConfigUpdated();
@@ -127,8 +134,9 @@ protected:
   void tight13FileCreateDirRequest(const std::string& dir) override;
 
 private:
+  bool readyForVideo();
+  void tryVideoUpdate();
   void requireKeyFrame();
-  void requestPendingKeyFrame();
   void flushNoDataUpdateIfReady();
   bool fileTransferEnabled() const;
   bool ensureFileTransferReady(bool isTight13, uint8_t tight13Flags = 0,
@@ -145,12 +153,16 @@ private:
   ScrcpyServer* server_;
   ZeroCopyOutStream zeroCopyOs_;
   std::unique_ptr<AdbFileTransferSession> ftSession_;
+  std::unique_ptr<rfb::EncodeManager> encodeManager_;
+  core::Region requestedRegion_;
+  core::Region continuousRegion_;
+  core::Region sentRegion_;
+  uint64_t lastFrameSerial_ = 0;
   bool tight13DownloadPendingWrite_;
   uint64_t tight13DownloadSerial_ = 0;
   bool inProcessMessages_;
-  bool receivedEncodings_;
   bool continuousUpdates_;
-  bool updateRequested_;
+  bool videoRequested_;
   bool pendingKeyFrameRequest_;
   bool retryVideoOnWritable_;
   bool needsKeyFrame_;

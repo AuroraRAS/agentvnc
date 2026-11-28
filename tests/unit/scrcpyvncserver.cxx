@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -43,6 +44,8 @@
 #include <network/UnixSocket.h>
 #include <rdr/FdInStream.h>
 #include <rdr/FdOutStream.h>
+#include <rdr/MemOutStream.h>
+#include <rfb/Decoder.h>
 #include <rfb/Exception.h>
 #include <rfb/PixelBuffer.h>
 #include <rfb/PixelFormat.h>
@@ -421,6 +424,47 @@ void initialiseRfb(ScrcpyServer& server, int fd)
   std::vector<uint8_t> name(readBe32(header + 20));
   readAllTimeout(fd, name.data(), name.size());
 }
+
+#ifdef HAVE_LIBAV
+// A 32x16 red IDR and a blue P-frame generated with libx264.
+const uint8_t kRedFrame[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42,
+  0xc0, 0x0a, 0xd9, 0x0b, 0xa1, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00,
+  0x03, 0x00, 0x02, 0x8f, 0x12, 0x26, 0x48, 0x00, 0x00, 0x00, 0x01, 0x68,
+  0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc,
+  0x46, 0x28, 0x00, 0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00,
+  0x2f, 0xad, 0x27, 0x80,
+};
+const size_t kRedConfigSize = 40;
+const uint8_t kBlueFrame[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x38,
+  0x0b, 0xfc, 0xdf, 0xff, 0xf0, 0x45, 0x14, 0x00, 0x05, 0x0e, 0x7c, 0x70,
+  0x00, 0x1b, 0x06, 0x8e, 0x00, 0x02, 0x34, 0x38, 0x9f,
+};
+
+void readPixelUpdate(int fd, int encoding, const core::Rect& rect,
+                     const rfb::ServerParams& params, rfb::Decoder* decoder,
+                     uint8_t rgb[3])
+{
+  uint8_t header[16];
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(fd, header, sizeof(header)));
+  ASSERT_EQ(header[0], rfb::msgTypeFramebufferUpdate);
+  ASSERT_EQ(readBe16(header + 2), 1u);
+  ASSERT_EQ(readBe16(header + 4), rect.tl.x);
+  ASSERT_EQ(readBe16(header + 6), rect.tl.y);
+  ASSERT_EQ(readBe16(header + 8), rect.width());
+  ASSERT_EQ(readBe16(header + 10), rect.height());
+  ASSERT_EQ(readBeS32(header + 12), encoding);
+
+  rdr::FdInStream in(fd);
+  rdr::MemOutStream payload;
+  ASSERT_TRUE(decoder->readRect(rect, &in, params, &payload));
+  rfb::ManagedPixelBuffer framebuffer(params.pf(), params.width(), params.height());
+  decoder->decodeRect(rect, payload.data(), payload.length(), params, &framebuffer);
+  int stride;
+  params.pf().rgbFromBuffer(rgb, framebuffer.getBuffer(rect, &stride), 1);
+}
+#endif
 
 } // namespace
 
@@ -882,7 +926,7 @@ TEST(ScrcpyControlTest, SerializesMessagesAndParsesClipboard)
   ::close(fds[1]);
 }
 
-TEST(ScrcpyVncEndToEndTest, RejectsUnsupportedViewerAndQueryConnections)
+TEST(ScrcpyVncEndToEndTest, RejectsQueryConnections)
 {
   rfb::SecurityServer::secTypes.setParam("None");
 
@@ -892,18 +936,6 @@ TEST(ScrcpyVncEndToEndTest, RejectsUnsupportedViewerAndQueryConnections)
   ScrcpyServer server;
   server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2,
                               1920, 1080, "Test");
-
-  int unsupported[2];
-  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, unsupported), 0);
-  network::UnixSocket viewer(unsupported[1]);
-  ASSERT_TRUE(server.addSocket(new network::UnixSocket(unsupported[0])));
-  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, viewer.getFd()));
-
-  uint8_t noEncodings[] = {rfb::msgTypeSetEncodings, 0, 0, 0};
-  writeAll(viewer.getFd(), noEncodings, sizeof(noEncodings));
-  ASSERT_TRUE(server.step({}, 0));
-  uint8_t byte;
-  EXPECT_EQ(::recv(viewer.getFd(), &byte, 1, MSG_DONTWAIT), 0);
 
   int query[2];
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, query), 0);
@@ -916,6 +948,172 @@ TEST(ScrcpyVncEndToEndTest, RejectsUnsupportedViewerAndQueryConnections)
   readAllTimeout(queryViewer.getFd(), securityResult, sizeof(securityResult));
   EXPECT_EQ(readBe32(securityResult), 1u);
 }
+
+#ifdef HAVE_LIBAV
+TEST(ScrcpyVncEndToEndTest, SharesVideoBetweenRawAndH264Viewers)
+{
+  rfb::SecurityServer::secTypes.setParam("None");
+  int video[2], raw[2], h264[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, video), 0);
+  network::UnixSocket source(video[1]);
+  ScrcpyServer server;
+  server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2, 32, 16, "Test");
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, raw), 0);
+  network::UnixSocket rawViewer(raw[1]);
+  ASSERT_TRUE(server.addSocket(new network::UnixSocket(raw[0])));
+  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, raw[1]));
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, h264), 0);
+  network::UnixSocket h264Viewer(h264[1]);
+  ASSERT_TRUE(server.addSocket(new network::UnixSocket(h264[0])));
+  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, h264[1]));
+
+  rfb::ServerParams params;
+  params.setDimensions(32, 16);
+  params.setPF(rfb::PixelFormat(32, 24, false, true, 255, 255, 255, 16, 8, 0));
+  rfb::CMsgWriter rawCommands(&params, &rawViewer.outStream());
+  rfb::CMsgWriter h264Commands(&params, &h264Viewer.outStream());
+  h264Commands.writeSetEncodings({rfb::encodingH264, rfb::encodingTight});
+
+  const core::Rect region(3, 2, 7, 5);
+  rawCommands.writeFramebufferUpdateRequest(region, false);
+  h264Commands.writeFramebufferUpdateRequest({0, 0, 32, 16}, false);
+  sendScrcpyPacket(video[1], UINT64_C(1) << 63, kRedFrame, kRedConfigSize);
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kRedFrame + kRedConfigSize,
+                   sizeof(kRedFrame) - kRedConfigSize);
+  ASSERT_TRUE(server.step({}, 0));
+
+  uint8_t h264Update[24 + sizeof(kRedFrame)];
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(h264[1], h264Update, sizeof(h264Update)));
+  EXPECT_EQ(readBeS32(h264Update + 12), rfb::encodingH264);
+  EXPECT_EQ(std::memcmp(h264Update + 24, kRedFrame, sizeof(kRedFrame)), 0);
+
+  std::unique_ptr<rfb::Decoder> decoder(rfb::Decoder::createDecoder(rfb::encodingRaw));
+  uint8_t rgb[3];
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  EXPECT_GT(rgb[0], 240);
+  EXPECT_LT(rgb[2], 10);
+
+  sendScrcpyPacket(video[1], 0, kBlueFrame, sizeof(kBlueFrame));
+  ASSERT_TRUE(server.step({}, 0));
+  struct pollfd pfd = {raw[1], POLLIN, 0};
+  EXPECT_EQ(::poll(&pfd, 1, 0), 0);
+
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  EXPECT_LT(rgb[0], 10);
+  EXPECT_GT(rgb[2], 240);
+
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  ASSERT_TRUE(server.step({}, 0));
+  EXPECT_EQ(::poll(&pfd, 1, 0), 0);
+
+  rawCommands.writeSetEncodings({rfb::encodingH264});
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kRedFrame, sizeof(kRedFrame));
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(raw[1], h264Update, sizeof(h264Update)));
+  EXPECT_EQ(readBeS32(h264Update + 12), rfb::encodingH264);
+  EXPECT_EQ(readBe32(h264Update + 20), 1u);
+
+  rawCommands.writeSetEncodings({});
+  rawCommands.writeFramebufferUpdateRequest(region, false);
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  EXPECT_GT(rgb[0], 240);
+
+  rawCommands.writeSetEncodings({static_cast<uint32_t>(rfb::pseudoEncodingDesktopSize)});
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kFrame1080, sizeof(kFrame1080));
+  ASSERT_TRUE(server.step({}, 0));
+  uint8_t resize[16];
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(raw[1], resize, sizeof(resize)));
+  EXPECT_EQ(readBeS32(resize + 12), rfb::pseudoEncodingDesktopSize);
+  EXPECT_EQ(readBe16(resize + 8), 1920);
+  EXPECT_EQ(readBe16(resize + 10), 1080);
+
+  params.setDimensions(1920, 1080);
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  for (uint8_t component : rgb)
+    EXPECT_NEAR(component, 128, 8);
+}
+
+TEST(ScrcpyVncEndToEndTest, TranscodesToCommonRfbEncodings)
+{
+  rfb::SecurityServer::secTypes.setParam("None");
+  int video[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, video), 0);
+  network::UnixSocket source(video[1]);
+  ScrcpyServer server;
+  server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2, 32, 16, "Test");
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kRedFrame, sizeof(kRedFrame));
+  ASSERT_TRUE(server.step({}, 0));
+
+  for (int encoding : {rfb::encodingRRE, rfb::encodingHextile, rfb::encodingTight,
+                       rfb::encodingZRLE, rfb::encodingJPEG}) {
+    SCOPED_TRACE(encoding);
+    int pair[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
+    network::UnixSocket viewer(pair[1]);
+    ASSERT_TRUE(server.addSocket(new network::UnixSocket(pair[0])));
+    ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, pair[1]));
+    rfb::ServerParams params;
+    params.setDimensions(32, 16);
+    params.setPF(rfb::PixelFormat(16, 16, true, true, 31, 63, 31, 11, 5, 0));
+    rfb::CMsgWriter commands(&params, &viewer.outStream());
+    commands.writeSetPixelFormat(params.pf());
+    if (encoding == rfb::encodingJPEG) {
+      commands.writeSetEncodings({static_cast<uint32_t>(encoding),
+                                   static_cast<uint32_t>(rfb::pseudoEncodingSubsampGray)});
+    } else {
+      commands.writeSetEncodings({static_cast<uint32_t>(encoding)});
+    }
+    commands.writeFramebufferUpdateRequest({0, 0, 32, 16}, false);
+    ASSERT_TRUE(server.step({}, 0));
+
+    std::unique_ptr<rfb::Decoder> decoder(rfb::Decoder::createDecoder(encoding));
+    uint8_t rgb[3];
+    ASSERT_NO_FATAL_FAILURE(readPixelUpdate(pair[1], encoding, {0, 0, 32, 16},
+                                            params, decoder.get(), rgb));
+    if (encoding == rfb::encodingJPEG) {
+      EXPECT_NEAR(rgb[0], 76, 10);
+      EXPECT_NEAR(rgb[1], 76, 10);
+      EXPECT_NEAR(rgb[2], 76, 10);
+    } else {
+      EXPECT_GT(rgb[0], 240);
+      EXPECT_LT(rgb[1], 10);
+      EXPECT_LT(rgb[2], 10);
+    }
+  }
+}
+#else
+TEST(ScrcpyVncEndToEndTest, RejectsNonH264NegotiationWithoutTranscoding)
+{
+  rfb::SecurityServer::secTypes.setParam("None");
+
+  int video[2], connection[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, video), 0);
+  network::UnixSocket source(video[1]);
+  ScrcpyServer server;
+  server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2, 32, 16, "Test");
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, connection), 0);
+  network::UnixSocket viewer(connection[1]);
+  ASSERT_TRUE(server.addSocket(new network::UnixSocket(connection[0])));
+  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, viewer.getFd()));
+
+  rfb::ServerParams params;
+  rfb::CMsgWriter commands(&params, &viewer.outStream());
+  commands.writeSetEncodings({rfb::encodingRaw});
+  ASSERT_TRUE(server.step({}, 0));
+  uint8_t byte;
+  EXPECT_EQ(::recv(viewer.getFd(), &byte, 1, MSG_DONTWAIT), 0);
+}
+#endif
 
 TEST(ScrcpyVncEndToEndTest, ResyncsAfterSkippedFramesAndConfigChanges)
 {
