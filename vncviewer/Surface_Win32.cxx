@@ -23,10 +23,11 @@
 #include <assert.h>
 
 #include <FL/Fl_RGB_Image.H>
-#include <FL/x.H>
+#include <FL/platform.H>
 
 #include <core/Exception.h>
 
+#include "Scale.h"
 #include "Surface.h"
 
 void Surface::clear(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
@@ -39,8 +40,8 @@ void Surface::clear(unsigned char r, unsigned char g, unsigned char b, unsigned 
   b = (unsigned)b * a / 255;
 
   out = data;
-  for (y = 0;y < width();y++) {
-    for (x = 0;x < height();x++) {
+  for (y = 0;y < height();y++) {
+    for (x = 0;x < width();x++) {
       out->rgbRed = r;
       out->rgbGreen = g;
       out->rgbBlue = b;
@@ -51,33 +52,60 @@ void Surface::clear(unsigned char r, unsigned char g, unsigned char b, unsigned 
 }
 
 void Surface::draw(int src_x, int src_y, int dst_x, int dst_y,
-                   int dst_w, int dst_h)
+                   int dst_w, int dst_h, int scale)
 {
   HDC dc;
+
+  assert(scale >= 1);
 
   dc = CreateCompatibleDC(fl_gc);
   if (!dc)
     throw core::win32_error("CreateCompatibleDC", GetLastError());
 
-  if (!SelectObject(dc, bitmap))
-    throw core::win32_error("SelectObject", GetLastError());
+  if (!SelectObject(dc, bitmap)) {
+    DWORD err = GetLastError();
+    DeleteDC(dc);
+    throw core::win32_error("SelectObject", err);
+  }
 
-  if (!BitBlt(fl_gc, dst_x, dst_y, dst_w, dst_h,
-              dc, src_x, src_y, SRCCOPY)) {
-    // If the desktop we're rendering to is inactive (like when the screen
-    // is locked or the UAC is active), then GDI calls will randomly fail.
-    // This is completely undocumented so we have no idea how best to deal
-    // with it. For now, we've only seen this error and for this function
-    // so only ignore this combination.
-    if (GetLastError() != ERROR_INVALID_HANDLE)
-      throw core::win32_error("BitBlt", GetLastError());
+  if (scale == 1) {
+    if (!BitBlt(fl_gc, dst_x, dst_y, dst_w, dst_h,
+                dc, src_x, src_y, SRCCOPY)) {
+      // If the desktop we're rendering to is inactive (like when the screen
+      // is locked or the UAC is active), then GDI calls will randomly fail.
+      // This is completely undocumented so we have no idea how best to deal
+      // with it. For now, we've only seen this error and for this function
+      // so only ignore this combination.
+      DWORD err = GetLastError();
+      if (err != ERROR_INVALID_HANDLE) {
+        DeleteDC(dc);
+        throw core::win32_error("BitBlt", err);
+      }
+    }
+  } else {
+    ScaledBlitParams p = computeScaledBlitParams(src_x, src_y,
+                                                 dst_x, dst_y,
+                                                 dst_w, dst_h, scale);
+    int saved = SaveDC(fl_gc);
+    IntersectClipRect(fl_gc, dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
+    SetStretchBltMode(fl_gc, COLORONCOLOR);
+    if (!StretchBlt(fl_gc, p.dstX, p.dstY, p.dstW, p.dstH,
+                    dc, p.srcX, p.srcY, p.srcW, p.srcH, SRCCOPY)) {
+      DWORD err = GetLastError();
+      if (err != ERROR_INVALID_HANDLE) {
+        RestoreDC(fl_gc, saved);
+        DeleteDC(dc);
+        throw core::win32_error("StretchBlt", err);
+      }
+    }
+    RestoreDC(fl_gc, saved);
   }
 
   DeleteDC(dc);
 }
 
 void Surface::draw(Surface* dst, int src_x, int src_y,
-                   int dst_x, int dst_y, int dst_w, int dst_h)
+                   int dst_x, int dst_y, int dst_w, int dst_h, int scale)
 {
   HDC origdc, dstdc;
 
@@ -90,7 +118,7 @@ void Surface::draw(Surface* dst, int src_x, int src_y,
 
   origdc = fl_gc;
   fl_gc = dstdc;
-  draw(src_x, src_y, dst_x, dst_y, dst_w, dst_h);
+  draw(src_x, src_y, dst_x, dst_y, dst_w, dst_h, scale);
   fl_gc = origdc;
 
   DeleteDC(dstdc);
@@ -173,14 +201,14 @@ void Surface::update(const Fl_RGB_Image* image)
   RGBQUAD* out;
   int x, y;
 
-  assert(image->w() == width());
-  assert(image->h() == height());
+  assert(image->data_w() == width());
+  assert(image->data_h() == height());
 
   // Convert data and pre-multiply alpha
   in = (const unsigned char*)image->data()[0];
   out = data;
-  for (y = 0;y < image->w();y++) {
-    for (x = 0;x < image->h();x++) {
+  for (y = 0;y < image->data_h();y++) {
+    for (x = 0;x < image->data_w();x++) {
       switch (image->d()) {
       case 1:
         out->rgbBlue = in[0];
@@ -211,7 +239,7 @@ void Surface::update(const Fl_RGB_Image* image)
       out++;
     }
     if (image->ld() != 0)
-      in += image->ld() - image->w() * image->d();
+      in += image->ld() - image->data_w() * image->d();
   }
 }
 

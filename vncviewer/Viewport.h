@@ -46,6 +46,22 @@ public:
   // Flush updates to screen
   void updateWindow();
 
+  // Resize the remote framebuffer without changing the scale factor
+  void resizeFramebuffer(int fb_w, int fb_h);
+
+  int getScaleFactor() const { return scale; }
+  void setScaleFactor(int factor);
+
+  int framebufferWidth() const;
+  int framebufferHeight() const;
+
+  int phys_x() const { return physX; }
+  int phys_y() const { return physY; }
+  int phys_w() const;
+  int phys_h() const;
+  void setPhysicalPosition(int px, int py, float uiScale);
+  void syncLogicalGeometry(float uiScale);
+
   // New image for the locally rendered cursor
   void setCursor();
 
@@ -53,6 +69,8 @@ public:
   void setLEDState(unsigned int state);
 
   void draw(Surface* dst);
+  void draw(Surface* dst, int clipX, int clipY, int clipW, int clipH);
+  void draw(int clipX, int clipY, int clipW, int clipH);
 
   // Clipboard events
   void handleClipboardRequest();
@@ -62,8 +80,6 @@ public:
   // Fl_Widget callback methods
 
   void draw() override;
-
-  void resize(int x, int y, int w, int h) override;
 
   int handle(int event) override;
 
@@ -106,6 +122,8 @@ private:
   CConn* cc;
 
   PlatformPixelBuffer* frameBuffer;
+  int scale;
+  int physX, physY;
 
   core::Point lastPointerPos;
   uint16_t lastButtonMask;
