@@ -24,7 +24,6 @@
 #include "ScrcpyServer.h"
 #include "parameters.h"
 
-#include <algorithm>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -38,10 +37,12 @@
 #include <network/Socket.h>
 #include <rdr/FdInStream.h>
 #include <rdr/InStream.h>
+#include <rfb/EncodeManager.h>
 #include <rfb/Exception.h>
-#include <rfb/PixelFormat.h>
+#include <rfb/PixelBuffer.h>
 #include <rfb/SMsgWriter.h>
 #include <rfb/ServerCore.h>
+#include <rfb/UpdateTracker.h>
 #include <rfb/encodings.h>
 #include <rfb/fenceTypes.h>
 #include <rfb/fileTransferTypes.h>
@@ -85,9 +86,8 @@ ScrcpyClient::ScrcpyClient(ScrcpyServer* server, network::Socket* s,
     zeroCopyOs_(s->getFd()),
     tight13DownloadPendingWrite_(false),
     inProcessMessages_(false),
-    receivedEncodings_(false),
     continuousUpdates_(false),
-    updateRequested_(false),
+    videoRequested_(false),
     pendingKeyFrameRequest_(false),
     retryVideoOnWritable_(false),
     needsKeyFrame_(true),
@@ -215,8 +215,7 @@ void ScrcpyClient::processSocketReadEvent()
       return;
 
     getOutStream()->cork(false);
-    flushNoDataUpdateIfReady();
-    requestPendingKeyFrame();
+    tryVideoUpdate();
   } catch (rdr::end_of_stream&) {
     inProcessMessages_ = false;
     close(_("Clean disconnection"));
@@ -235,7 +234,6 @@ void ScrcpyClient::processSocketWriteEvent()
     getOutStream()->flush();
     if (getOutStream() != &zeroCopyOs_)
       zeroCopyOs_.flush();
-    flushNoDataUpdateIfReady();
     if (tight13DownloadPendingWrite_ && !zeroCopyOs_.hasBufferedData()) {
       tight13DownloadPendingWrite_ = false;
       if (ftSession_)
@@ -243,9 +241,9 @@ void ScrcpyClient::processSocketWriteEvent()
     }
     if (retryVideoOnWritable_ && !zeroCopyOs_.hasBufferedData()) {
       retryVideoOnWritable_ = false;
-      if (readyForVideo() && needsKeyFrame_)
-        server_->clientRequestsKeyFrame(this);
+      pendingKeyFrameRequest_ = needsKeyFrame_;
     }
+    tryVideoUpdate();
   } catch (std::exception& e) {
     close(e.what());
   }
@@ -296,14 +294,20 @@ void ScrcpyClient::clientReady(bool shared)
 
 void ScrcpyClient::setEncodings(int nEncodings, const int32_t* encodings)
 {
-  if (nEncodings == 0 ||
-      std::find(encodings, encodings + nEncodings, rfb::encodingH264) ==
-      encodings + nEncodings) {
-    throw rfb::protocol_error(_("Client does not support Open H.264 encoding (50)"));
-  }
-
+  bool usedH264Video = usesH264Video();
   rfb::SConnection::setEncodings(nEncodings, encodings);
-  receivedEncodings_ = true;
+#ifndef HAVE_LIBAV
+  if (!usesH264Video()) {
+    throw rfb::protocol_error(
+      _("Client does not support Open H.264 encoding (50) and transcoding is unavailable"));
+  }
+#endif
+  if (usedH264Video != usesH264Video()) {
+    requireKeyFrame();
+    pendingKeyFrameRequest_ = usesH264Video();
+    retryVideoOnWritable_ = false;
+    lastFrameSerial_ = 0;
+  }
   if (!client.supportsContinuousUpdates() && continuousUpdates_) {
     continuousUpdates_ = false;
     requireKeyFrame();
@@ -329,12 +333,17 @@ void ScrcpyClient::framebufferUpdateRequest(const core::Rect& r,
 
   rfb::SConnection::framebufferUpdateRequest(r, incremental);
 
+  core::Rect requested = r.intersect({0, 0, client.width(), client.height()});
   if (!incremental || !continuousUpdates_)
-    updateRequested_ = true;
+    requestedRegion_.assign_union(requested);
+  if (!requested.is_empty())
+    videoRequested_ = true;
 
-  if (!incremental)
+  if (!incremental) {
+    sentRegion_.assign_subtract(requested);
     requireKeyFrame();
-  if (needsKeyFrame_)
+  }
+  if (usesH264Video() && needsKeyFrame_)
     pendingKeyFrameRequest_ = true;
 }
 
@@ -359,8 +368,8 @@ void ScrcpyClient::fence(uint32_t flags, unsigned len, const uint8_t data[])
   writer()->writeFence(flags, len, data);
 }
 
-void ScrcpyClient::enableContinuousUpdates(bool enable, int /*x*/, int /*y*/,
-                                           int /*w*/, int /*h*/)
+void ScrcpyClient::enableContinuousUpdates(bool enable, int x, int y,
+                                           int w, int h)
 {
   if (!accessCheck(rfb::AccessView))
     return;
@@ -372,8 +381,13 @@ void ScrcpyClient::enableContinuousUpdates(bool enable, int /*x*/, int /*y*/,
 
   continuousUpdates_ = enable;
   if (enable) {
-    updateRequested_ = false;
-    if (needsKeyFrame_)
+    core::Rect rect;
+    rect.setXYWH(x, y, w, h);
+    continuousRegion_.reset(rect.intersect({0, 0, client.width(), client.height()}));
+    requestedRegion_.clear();
+    if (!continuousRegion_.is_empty())
+      videoRequested_ = true;
+    if (usesH264Video() && needsKeyFrame_)
       pendingKeyFrameRequest_ = true;
   } else {
     requireKeyFrame();
@@ -985,13 +999,20 @@ void ScrcpyClient::processFileTransferEvents()
   }
 }
 
+bool ScrcpyClient::usesH264Video() const
+{
+  return client.supportsEncoding(rfb::encodingH264);
+}
+
+bool ScrcpyClient::wantsTranscodedVideo()
+{
+  return state() == RFBSTATE_NORMAL && videoRequested_ && !usesH264Video();
+}
+
 bool ScrcpyClient::readyForVideo()
 {
-  if (state() != RFBSTATE_NORMAL)
-    return false;
-  if (!receivedEncodings_ || !client.supportsEncoding(rfb::encodingH264))
-    return false;
-  return continuousUpdates_ || updateRequested_;
+  return state() == RFBSTATE_NORMAL &&
+         (continuousUpdates_ || !requestedRegion_.is_empty());
 }
 
 void ScrcpyClient::requireKeyFrame()
@@ -1000,14 +1021,23 @@ void ScrcpyClient::requireKeyFrame()
   needsReset_ = true;
 }
 
-void ScrcpyClient::requestPendingKeyFrame()
+void ScrcpyClient::tryVideoUpdate()
 {
-  if (!pendingKeyFrameRequest_)
+  if (!readyForVideo())
     return;
 
-  pendingKeyFrameRequest_ = false;
-  if (readyForVideo())
-    server_->clientRequestsKeyFrame(this);
+  if (usesH264Video()) {
+    flushNoDataUpdateIfReady();
+    if (pendingKeyFrameRequest_) {
+      pendingKeyFrameRequest_ = false;
+      if (readyForVideo())
+        server_->clientRequestsKeyFrame(this);
+    }
+  } else {
+    if (wantsTranscodedVideo())
+      server_->sendTranscodedVideo(this);
+    flushNoDataUpdateIfReady();
+  }
 }
 
 void ScrcpyClient::flushNoDataUpdateIfReady()
@@ -1016,7 +1046,7 @@ void ScrcpyClient::flushNoDataUpdateIfReady()
     return;
   if (!writer()->needFakeUpdate())
     return;
-  if (!continuousUpdates_ && !updateRequested_)
+  if (!readyForVideo())
     return;
   if (zeroCopyOs_.hasBufferedData())
     return;
@@ -1028,7 +1058,7 @@ void ScrcpyClient::flushNoDataUpdateIfReady()
     writer()->writeFramebufferUpdateEnd();
   }
   if (!continuousUpdates_)
-    updateRequested_ = false;
+    requestedRegion_.clear();
 }
 
 void ScrcpyClient::onDesktopResize(int width, int height)
@@ -1047,6 +1077,8 @@ void ScrcpyClient::onDesktopResize(int width, int height)
     }
 
     writer()->writeDesktopSize(rfb::reasonServer);
+    if (encodeManager_)
+      encodeManager_->pruneLosslessRefresh({{0, 0, width, height}});
     requireKeyFrame();
     needsResetAll_ = true;
 
@@ -1072,6 +1104,44 @@ void ScrcpyClient::announceClipboardOrClose(bool available)
   }
 }
 
+void ScrcpyClient::sendTranscodedFrame(const rfb::PixelBuffer* frame,
+                                       uint64_t frameSerial)
+{
+  if (!readyForVideo() || zeroCopyOs_.hasBufferedData())
+    return;
+
+  try {
+    if (writer()->needNoDataUpdate()) {
+      flushNoDataUpdateIfReady();
+      if (!readyForVideo() || zeroCopyOs_.hasBufferedData())
+        return;
+    }
+
+    if (lastFrameSerial_ != frameSerial) {
+      lastFrameSerial_ = frameSerial;
+      sentRegion_.clear();
+    }
+
+    core::Region requested = requestedRegion_;
+    if (continuousUpdates_)
+      requested.assign_union(continuousRegion_);
+    requested.assign_intersect(frame->getRect());
+
+    rfb::UpdateInfo update;
+    update.changed = requested.subtract(sentRegion_);
+    if (update.is_empty())
+      return;
+
+    if (!encodeManager_)
+      encodeManager_.reset(new rfb::EncodeManager(this));
+    encodeManager_->writeUpdate(update, frame, nullptr);
+    sentRegion_.assign_union(update.changed);
+    requestedRegion_.clear();
+  } catch (std::exception& e) {
+    close(e.what());
+  }
+}
+
 bool ScrcpyClient::sendH264Frame(int width, int height,
                                  const std::vector<uint8_t>& spsPps,
                                  const uint8_t* nalData, size_t nalLen,
@@ -1092,7 +1162,7 @@ bool ScrcpyClient::sendH264Frame(int width, int height,
         return false;
       }
       flushNoDataUpdateIfReady();
-      if (!continuousUpdates_ && !updateRequested_) {
+      if (!readyForVideo()) {
         requireKeyFrame();
         return false;
       }
@@ -1175,7 +1245,7 @@ bool ScrcpyClient::sendH264Frame(int width, int height,
     needsResetAll_ = false;
     retryVideoOnWritable_ = false;
     if (!continuousUpdates_)
-      updateRequested_ = false;
+      requestedRegion_.clear();
 
     return true;
   } catch (std::exception& e) {

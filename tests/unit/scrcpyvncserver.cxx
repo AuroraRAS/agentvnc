@@ -26,10 +26,15 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
@@ -38,11 +43,15 @@
 #include <gtest/gtest.h>
 
 #include <core/Configuration.h>
+#include <core/Exception.h>
 #include <core/Rect.h>
+#include <core/string.h>
 #include <network/TcpSocket.h>
 #include <network/UnixSocket.h>
 #include <rdr/FdInStream.h>
 #include <rdr/FdOutStream.h>
+#include <rdr/MemOutStream.h>
+#include <rfb/Decoder.h>
 #include <rfb/Exception.h>
 #include <rfb/PixelBuffer.h>
 #include <rfb/PixelFormat.h>
@@ -76,6 +85,7 @@
 #include "H264SpsParser.h"
 #include "ScrcpyControl.h"
 #include "ScrcpyServer.h"
+#include "ScrcpyServerDownloader.h"
 #include "ScrcpyStream.h"
 #include "ZeroCopyOutStream.h"
 #include "../../unix/scrcpyvncserver/parameters.h"
@@ -421,6 +431,47 @@ void initialiseRfb(ScrcpyServer& server, int fd)
   std::vector<uint8_t> name(readBe32(header + 20));
   readAllTimeout(fd, name.data(), name.size());
 }
+
+#ifdef HAVE_LIBAV
+// A 32x16 red IDR and a blue P-frame generated with libx264.
+const uint8_t kRedFrame[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42,
+  0xc0, 0x0a, 0xd9, 0x0b, 0xa1, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00,
+  0x03, 0x00, 0x02, 0x8f, 0x12, 0x26, 0x48, 0x00, 0x00, 0x00, 0x01, 0x68,
+  0xcb, 0x83, 0xcb, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc,
+  0x46, 0x28, 0x00, 0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x28, 0xd8, 0xe0, 0x00,
+  0x2f, 0xad, 0x27, 0x80,
+};
+const size_t kRedConfigSize = 40;
+const uint8_t kBlueFrame[] = {
+  0x00, 0x00, 0x00, 0x01, 0x09, 0x30, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x38,
+  0x0b, 0xfc, 0xdf, 0xff, 0xf0, 0x45, 0x14, 0x00, 0x05, 0x0e, 0x7c, 0x70,
+  0x00, 0x1b, 0x06, 0x8e, 0x00, 0x02, 0x34, 0x38, 0x9f,
+};
+
+void readPixelUpdate(int fd, int encoding, const core::Rect& rect,
+                     const rfb::ServerParams& params, rfb::Decoder* decoder,
+                     uint8_t rgb[3])
+{
+  uint8_t header[16];
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(fd, header, sizeof(header)));
+  ASSERT_EQ(header[0], rfb::msgTypeFramebufferUpdate);
+  ASSERT_EQ(readBe16(header + 2), 1u);
+  ASSERT_EQ(readBe16(header + 4), rect.tl.x);
+  ASSERT_EQ(readBe16(header + 6), rect.tl.y);
+  ASSERT_EQ(readBe16(header + 8), rect.width());
+  ASSERT_EQ(readBe16(header + 10), rect.height());
+  ASSERT_EQ(readBeS32(header + 12), encoding);
+
+  rdr::FdInStream in(fd);
+  rdr::MemOutStream payload;
+  ASSERT_TRUE(decoder->readRect(rect, &in, params, &payload));
+  rfb::ManagedPixelBuffer framebuffer(params.pf(), params.width(), params.height());
+  decoder->decodeRect(rect, payload.data(), payload.length(), params, &framebuffer);
+  int stride;
+  params.pf().rgbFromBuffer(rgb, framebuffer.getBuffer(rect, &stride), 1);
+}
+#endif
 
 } // namespace
 
@@ -882,7 +933,7 @@ TEST(ScrcpyControlTest, SerializesMessagesAndParsesClipboard)
   ::close(fds[1]);
 }
 
-TEST(ScrcpyVncEndToEndTest, RejectsUnsupportedViewerAndQueryConnections)
+TEST(ScrcpyVncEndToEndTest, RejectsQueryConnections)
 {
   rfb::SecurityServer::secTypes.setParam("None");
 
@@ -892,18 +943,6 @@ TEST(ScrcpyVncEndToEndTest, RejectsUnsupportedViewerAndQueryConnections)
   ScrcpyServer server;
   server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2,
                               1920, 1080, "Test");
-
-  int unsupported[2];
-  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, unsupported), 0);
-  network::UnixSocket viewer(unsupported[1]);
-  ASSERT_TRUE(server.addSocket(new network::UnixSocket(unsupported[0])));
-  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, viewer.getFd()));
-
-  uint8_t noEncodings[] = {rfb::msgTypeSetEncodings, 0, 0, 0};
-  writeAll(viewer.getFd(), noEncodings, sizeof(noEncodings));
-  ASSERT_TRUE(server.step({}, 0));
-  uint8_t byte;
-  EXPECT_EQ(::recv(viewer.getFd(), &byte, 1, MSG_DONTWAIT), 0);
 
   int query[2];
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, query), 0);
@@ -916,6 +955,172 @@ TEST(ScrcpyVncEndToEndTest, RejectsUnsupportedViewerAndQueryConnections)
   readAllTimeout(queryViewer.getFd(), securityResult, sizeof(securityResult));
   EXPECT_EQ(readBe32(securityResult), 1u);
 }
+
+#ifdef HAVE_LIBAV
+TEST(ScrcpyVncEndToEndTest, SharesVideoBetweenRawAndH264Viewers)
+{
+  rfb::SecurityServer::secTypes.setParam("None");
+  int video[2], raw[2], h264[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, video), 0);
+  network::UnixSocket source(video[1]);
+  ScrcpyServer server;
+  server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2, 32, 16, "Test");
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, raw), 0);
+  network::UnixSocket rawViewer(raw[1]);
+  ASSERT_TRUE(server.addSocket(new network::UnixSocket(raw[0])));
+  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, raw[1]));
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, h264), 0);
+  network::UnixSocket h264Viewer(h264[1]);
+  ASSERT_TRUE(server.addSocket(new network::UnixSocket(h264[0])));
+  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, h264[1]));
+
+  rfb::ServerParams params;
+  params.setDimensions(32, 16);
+  params.setPF(rfb::PixelFormat(32, 24, false, true, 255, 255, 255, 16, 8, 0));
+  rfb::CMsgWriter rawCommands(&params, &rawViewer.outStream());
+  rfb::CMsgWriter h264Commands(&params, &h264Viewer.outStream());
+  h264Commands.writeSetEncodings({rfb::encodingH264, rfb::encodingTight});
+
+  const core::Rect region(3, 2, 7, 5);
+  rawCommands.writeFramebufferUpdateRequest(region, false);
+  h264Commands.writeFramebufferUpdateRequest({0, 0, 32, 16}, false);
+  sendScrcpyPacket(video[1], UINT64_C(1) << 63, kRedFrame, kRedConfigSize);
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kRedFrame + kRedConfigSize,
+                   sizeof(kRedFrame) - kRedConfigSize);
+  ASSERT_TRUE(server.step({}, 0));
+
+  uint8_t h264Update[24 + sizeof(kRedFrame)];
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(h264[1], h264Update, sizeof(h264Update)));
+  EXPECT_EQ(readBeS32(h264Update + 12), rfb::encodingH264);
+  EXPECT_EQ(std::memcmp(h264Update + 24, kRedFrame, sizeof(kRedFrame)), 0);
+
+  std::unique_ptr<rfb::Decoder> decoder(rfb::Decoder::createDecoder(rfb::encodingRaw));
+  uint8_t rgb[3];
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  EXPECT_GT(rgb[0], 240);
+  EXPECT_LT(rgb[2], 10);
+
+  sendScrcpyPacket(video[1], 0, kBlueFrame, sizeof(kBlueFrame));
+  ASSERT_TRUE(server.step({}, 0));
+  struct pollfd pfd = {raw[1], POLLIN, 0};
+  EXPECT_EQ(::poll(&pfd, 1, 0), 0);
+
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  EXPECT_LT(rgb[0], 10);
+  EXPECT_GT(rgb[2], 240);
+
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  ASSERT_TRUE(server.step({}, 0));
+  EXPECT_EQ(::poll(&pfd, 1, 0), 0);
+
+  rawCommands.writeSetEncodings({rfb::encodingH264});
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kRedFrame, sizeof(kRedFrame));
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(raw[1], h264Update, sizeof(h264Update)));
+  EXPECT_EQ(readBeS32(h264Update + 12), rfb::encodingH264);
+  EXPECT_EQ(readBe32(h264Update + 20), 1u);
+
+  rawCommands.writeSetEncodings({});
+  rawCommands.writeFramebufferUpdateRequest(region, false);
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  EXPECT_GT(rgb[0], 240);
+
+  rawCommands.writeSetEncodings({static_cast<uint32_t>(rfb::pseudoEncodingDesktopSize)});
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kFrame1080, sizeof(kFrame1080));
+  ASSERT_TRUE(server.step({}, 0));
+  uint8_t resize[16];
+  ASSERT_NO_FATAL_FAILURE(readAllTimeout(raw[1], resize, sizeof(resize)));
+  EXPECT_EQ(readBeS32(resize + 12), rfb::pseudoEncodingDesktopSize);
+  EXPECT_EQ(readBe16(resize + 8), 1920);
+  EXPECT_EQ(readBe16(resize + 10), 1080);
+
+  params.setDimensions(1920, 1080);
+  rawCommands.writeFramebufferUpdateRequest(region, true);
+  ASSERT_TRUE(server.step({}, 0));
+  ASSERT_NO_FATAL_FAILURE(readPixelUpdate(raw[1], rfb::encodingRaw, region,
+                                          params, decoder.get(), rgb));
+  for (uint8_t component : rgb)
+    EXPECT_NEAR(component, 128, 8);
+}
+
+TEST(ScrcpyVncEndToEndTest, TranscodesToCommonRfbEncodings)
+{
+  rfb::SecurityServer::secTypes.setParam("None");
+  int video[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, video), 0);
+  network::UnixSocket source(video[1]);
+  ScrcpyServer server;
+  server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2, 32, 16, "Test");
+  sendScrcpyPacket(video[1], UINT64_C(1) << 62, kRedFrame, sizeof(kRedFrame));
+  ASSERT_TRUE(server.step({}, 0));
+
+  for (int encoding : {rfb::encodingRRE, rfb::encodingHextile, rfb::encodingTight,
+                       rfb::encodingZRLE, rfb::encodingJPEG}) {
+    SCOPED_TRACE(encoding);
+    int pair[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
+    network::UnixSocket viewer(pair[1]);
+    ASSERT_TRUE(server.addSocket(new network::UnixSocket(pair[0])));
+    ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, pair[1]));
+    rfb::ServerParams params;
+    params.setDimensions(32, 16);
+    params.setPF(rfb::PixelFormat(16, 16, true, true, 31, 63, 31, 11, 5, 0));
+    rfb::CMsgWriter commands(&params, &viewer.outStream());
+    commands.writeSetPixelFormat(params.pf());
+    if (encoding == rfb::encodingJPEG) {
+      commands.writeSetEncodings({static_cast<uint32_t>(encoding),
+                                   static_cast<uint32_t>(rfb::pseudoEncodingSubsampGray)});
+    } else {
+      commands.writeSetEncodings({static_cast<uint32_t>(encoding)});
+    }
+    commands.writeFramebufferUpdateRequest({0, 0, 32, 16}, false);
+    ASSERT_TRUE(server.step({}, 0));
+
+    std::unique_ptr<rfb::Decoder> decoder(rfb::Decoder::createDecoder(encoding));
+    uint8_t rgb[3];
+    ASSERT_NO_FATAL_FAILURE(readPixelUpdate(pair[1], encoding, {0, 0, 32, 16},
+                                            params, decoder.get(), rgb));
+    if (encoding == rfb::encodingJPEG) {
+      EXPECT_NEAR(rgb[0], 76, 10);
+      EXPECT_NEAR(rgb[1], 76, 10);
+      EXPECT_NEAR(rgb[2], 76, 10);
+    } else {
+      EXPECT_GT(rgb[0], 240);
+      EXPECT_LT(rgb[1], 10);
+      EXPECT_LT(rgb[2], 10);
+    }
+  }
+}
+#else
+TEST(ScrcpyVncEndToEndTest, RejectsNonH264NegotiationWithoutTranscoding)
+{
+  rfb::SecurityServer::secTypes.setParam("None");
+
+  int video[2], connection[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, video), 0);
+  network::UnixSocket source(video[1]);
+  ScrcpyServer server;
+  server.attachStreamsForTest(video[0], -1, ScrcpyProtocol::V2, 32, 16, "Test");
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, connection), 0);
+  network::UnixSocket viewer(connection[1]);
+  ASSERT_TRUE(server.addSocket(new network::UnixSocket(connection[0])));
+  ASSERT_NO_FATAL_FAILURE(initialiseRfb(server, viewer.getFd()));
+
+  rfb::ServerParams params;
+  rfb::CMsgWriter commands(&params, &viewer.outStream());
+  commands.writeSetEncodings({rfb::encodingRaw});
+  ASSERT_TRUE(server.step({}, 0));
+  uint8_t byte;
+  EXPECT_EQ(::recv(viewer.getFd(), &byte, 1, MSG_DONTWAIT), 0);
+}
+#endif
 
 TEST(ScrcpyVncEndToEndTest, ResyncsAfterSkippedFramesAndConfigChanges)
 {
@@ -3727,4 +3932,695 @@ TEST(ScrcpyVncEndToEndTest, GIIAccessRightsIsolationAndDisableFlags)
     cliE.processMsg();
     EXPECT_FALSE(cliE.server.supportsGII);
   }
+}
+
+namespace {
+
+class EnvVarGuard {
+public:
+  EnvVarGuard(const char* name, const char* value)
+    : name_(name), hadOriginal_(false)
+  {
+    const char* cur = ::getenv(name_);
+    if (cur != nullptr) {
+      hadOriginal_ = true;
+      original_ = cur;
+    }
+    if (value != nullptr)
+      ::setenv(name_, value, 1);
+    else
+      ::unsetenv(name_);
+  }
+
+  ~EnvVarGuard()
+  {
+    if (hadOriginal_)
+      ::setenv(name_, original_.c_str(), 1);
+    else
+      ::unsetenv(name_);
+  }
+
+  EnvVarGuard(const EnvVarGuard&) = delete;
+  EnvVarGuard& operator=(const EnvVarGuard&) = delete;
+
+private:
+  const char* name_;
+  bool hadOriginal_;
+  std::string original_;
+};
+
+class StringParamGuard {
+public:
+  StringParamGuard(core::StringParameter& param, const char* newValue)
+    : param_(param), original_(static_cast<const char*>(param))
+  {
+    param_.setParam(newValue);
+  }
+
+  ~StringParamGuard()
+  {
+    param_.setParam(original_.c_str());
+  }
+
+  StringParamGuard(const StringParamGuard&) = delete;
+  StringParamGuard& operator=(const StringParamGuard&) = delete;
+
+private:
+  core::StringParameter& param_;
+  std::string original_;
+};
+
+class TempDirGuard {
+public:
+  explicit TempDirGuard(const std::string& prefix)
+  {
+    std::string tmpl = prefix + "XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* res = ::mkdtemp(buf.data());
+    if (res != nullptr)
+      path_ = res;
+  }
+
+  ~TempDirGuard()
+  {
+    if (!path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
+    }
+  }
+
+  const std::string& path() const { return path_; }
+
+  TempDirGuard(const TempDirGuard&) = delete;
+  TempDirGuard& operator=(const TempDirGuard&) = delete;
+
+private:
+  std::string path_;
+};
+
+bool writeBinaryFile(const std::string& path, const std::string& content)
+{
+  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0)
+    return false;
+  size_t off = 0;
+  while (off < content.size()) {
+    ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ::close(fd);
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return ::close(fd) == 0;
+}
+
+std::string readBinaryFile(const std::string& path)
+{
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return "";
+  std::string out;
+  char buf[4096];
+  while (true) {
+    ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n > 0)
+      out.append(buf, static_cast<size_t>(n));
+    else if (n == 0)
+      break;
+    else if (errno != EINTR)
+      break;
+  }
+  ::close(fd);
+  return out;
+}
+
+bool hasTempFilesInDir(const std::string& dirPath)
+{
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
+    std::string name = entry.path().filename().string();
+    if (name.find(".tmp.") != std::string::npos)
+      return true;
+  }
+  return false;
+}
+
+#ifdef HAVE_LIBCURL
+
+class MockReleaseServer {
+public:
+  MockReleaseServer()
+    : listenFd_(-1), port_(0), stop_(false),
+      sumsStatus_(200), assetStatus_(200)
+  {}
+
+  ~MockReleaseServer()
+  {
+    stop();
+  }
+
+  bool start()
+  {
+    listenFd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listenFd_ < 0)
+      return false;
+    int one = 1;
+    ::setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listenFd_, reinterpret_cast<struct sockaddr*>(&addr),
+               sizeof(addr)) != 0 ||
+        ::listen(listenFd_, 16) != 0) {
+      ::close(listenFd_);
+      listenFd_ = -1;
+      return false;
+    }
+
+    port_ = network::getSockPort(listenFd_);
+    thread_ = std::thread([this]() { serveLoop(); });
+    return true;
+  }
+
+  void stop()
+  {
+    stop_ = true;
+    if (thread_.joinable())
+      thread_.join();
+    if (listenFd_ >= 0) {
+      ::close(listenFd_);
+      listenFd_ = -1;
+    }
+  }
+
+  std::string baseUrl() const
+  {
+    return core::format("http://127.0.0.1:%d/Genymobile/scrcpy/releases", port_);
+  }
+
+  void setLatestRelease(const std::string& tag,
+                        const std::string& sumsBody,
+                        const std::string& assetBody,
+                        int sumsStatus = 200,
+                        int assetStatus = 200)
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    latestTag_ = tag;
+    latestLocationOverride_.clear();
+    sumsStatus_ = sumsStatus;
+    sumsBody_ = sumsBody;
+    assetStatus_ = assetStatus;
+    assetBody_ = assetBody;
+  }
+
+  void setLatestLocationOverride(const std::string& location)
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    latestLocationOverride_ = location;
+  }
+
+  int hitCount(const std::string& target) const
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = hits_.find(target);
+    return (it == hits_.end()) ? 0 : it->second;
+  }
+
+  int totalHits() const
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    int sum = 0;
+    for (const auto& kv : hits_)
+      sum += kv.second;
+    return sum;
+  }
+
+private:
+  void serveLoop()
+  {
+    while (!stop_) {
+      struct pollfd pfd;
+      pfd.fd = listenFd_;
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+      if (::poll(&pfd, 1, 20) <= 0)
+        continue;
+
+      int cli = ::accept(listenFd_, nullptr, nullptr);
+      if (cli < 0)
+        continue;
+
+      std::string req;
+      char buf[2048];
+      while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
+        struct pollfd cpfd;
+        cpfd.fd = cli;
+        cpfd.events = POLLIN;
+        cpfd.revents = 0;
+        if (::poll(&cpfd, 1, 1000) <= 0)
+          break;
+        ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+        if (n <= 0)
+          break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+
+      std::string target;
+      size_t sp1 = req.find(' ');
+      if (sp1 != std::string::npos) {
+        size_t sp2 = req.find(' ', sp1 + 1);
+        if (sp2 != std::string::npos)
+          target = req.substr(sp1 + 1, sp2 - sp1 - 1);
+      }
+
+      std::string resp = buildResponse(target);
+      size_t off = 0;
+      while (off < resp.size()) {
+        ssize_t n = ::send(cli, resp.data() + off, resp.size() - off, 0);
+        if (n <= 0)
+          break;
+        off += static_cast<size_t>(n);
+      }
+      ::close(cli);
+    }
+  }
+
+  std::string buildResponse(const std::string& target)
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    hits_[target]++;
+
+    const std::string prefix = "/Genymobile/scrcpy/releases";
+    if (target == prefix + "/latest") {
+      std::string loc = latestLocationOverride_.empty()
+                          ? (baseUrl() + "/tag/" + latestTag_)
+                          : latestLocationOverride_;
+      return core::format(
+        "HTTP/1.1 302 Found\r\n"
+        "Location: %s\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n",
+        loc.c_str());
+    }
+
+    std::string sumsPath = prefix + "/download/" + latestTag_ + "/SHA256SUMS.txt";
+    std::string cdnSumsPath = "/cdn/" + latestTag_ + "/SHA256SUMS.txt";
+    if (target == sumsPath) {
+      return core::format(
+        "HTTP/1.1 302 Found\r\n"
+        "Location: http://127.0.0.1:%d%s\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n",
+        port_, cdnSumsPath.c_str());
+    }
+    if (target == cdnSumsPath) {
+      std::string body = (sumsStatus_ == 200) ? sumsBody_ : "Not Found\n";
+      std::string hdr = core::format(
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n\r\n",
+        sumsStatus_, (sumsStatus_ == 200 ? "OK" : "Not Found"), body.size());
+      return hdr + body;
+    }
+
+    std::string assetName = "scrcpy-server-" + latestTag_;
+    std::string assetPath = prefix + "/download/" + latestTag_ + "/" + assetName;
+    std::string cdnAssetPath = "/cdn/" + latestTag_ + "/" + assetName;
+    if (target == assetPath) {
+      return core::format(
+        "HTTP/1.1 302 Found\r\n"
+        "Location: http://127.0.0.1:%d%s\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n",
+        port_, cdnAssetPath.c_str());
+    }
+    if (target == cdnAssetPath) {
+      std::string body = (assetStatus_ == 200) ? assetBody_ : "Not Found\n";
+      std::string hdr = core::format(
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n\r\n",
+        assetStatus_, (assetStatus_ == 200 ? "OK" : "Not Found"), body.size());
+      return hdr + body;
+    }
+
+    return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  }
+
+  int listenFd_;
+  int port_;
+  std::atomic<bool> stop_;
+  std::thread thread_;
+
+  mutable std::mutex mu_;
+  std::map<std::string, int> hits_;
+  std::string latestTag_;
+  std::string latestLocationOverride_;
+  int sumsStatus_;
+  std::string sumsBody_;
+  int assetStatus_;
+  std::string assetBody_;
+};
+
+#endif // HAVE_LIBCURL
+
+} // namespace
+
+TEST(ScrcpyServerDownloaderTest, ValidatesAndParsesTagsAndChecksums)
+{
+  EXPECT_TRUE(ScrcpyServerDownloader::isValidReleaseTag("v1.0"));
+  EXPECT_TRUE(ScrcpyServerDownloader::isValidReleaseTag("v3.3.4"));
+  EXPECT_TRUE(ScrcpyServerDownloader::isValidReleaseTag("v5.0.1"));
+  EXPECT_TRUE(ScrcpyServerDownloader::isValidReleaseTag("v5.1"));
+  EXPECT_TRUE(ScrcpyServerDownloader::isValidReleaseTag("v10.20.30.40"));
+
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag(""));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("5.1"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v5"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v5."));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v.1"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v5..1"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v1.2.3.4.5"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v5.1/../x"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v5.1-rc1"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v5.1%2f"));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidReleaseTag("v1234567890.1234567890.1234567890.123456"));
+
+  const std::string base = "https://github.com/Genymobile/scrcpy/releases";
+  EXPECT_EQ(ScrcpyServerDownloader::parseReleaseTagFromLocation(
+              base + "/tag/v5.1", base), "v5.1");
+  EXPECT_EQ(ScrcpyServerDownloader::parseReleaseTagFromLocation(
+              base + "/tag/v5.0.1/?ref=latest#top", base + "/"), "v5.0.1");
+  EXPECT_EQ(ScrcpyServerDownloader::parseReleaseTagFromLocation(
+              "https://evil.example/Genymobile/scrcpy/releases/tag/v5.1", base), "");
+  EXPECT_EQ(ScrcpyServerDownloader::parseReleaseTagFromLocation(
+              "http://github.com/Genymobile/scrcpy/releases/tag/v5.1", base), "");
+  EXPECT_EQ(ScrcpyServerDownloader::parseReleaseTagFromLocation(
+              base + "/v5.1", base), "");
+  EXPECT_EQ(ScrcpyServerDownloader::parseReleaseTagFromLocation(
+              base + "/tag/v5.1/../v5.0", base), "");
+
+  EXPECT_GT(ScrcpyServerDownloader::compareReleaseTags("v5.10", "v5.2"), 0);
+  EXPECT_GT(ScrcpyServerDownloader::compareReleaseTags("v5.1.1", "v5.1"), 0);
+  EXPECT_EQ(ScrcpyServerDownloader::compareReleaseTags("v5.1", "v5.1.0"), 0);
+  EXPECT_LT(ScrcpyServerDownloader::compareReleaseTags("v3.3.4", "v5.0.1"), 0);
+
+  const std::string sha1 =
+    "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739";
+  const std::string sha1Upper =
+    "7ADB82C9634E015DF3B34D7EEF44A2A0FDE4CD2A5D302A886E438E47F15C1739";
+  const std::string sums =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  scrcpy-server-v5.1.bak\r\n" +
+    sha1Upper + "  scrcpy-server-v5.1\r\n" +
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *scrcpy-server-v5.0.1\n";
+  EXPECT_EQ(ScrcpyServerDownloader::parseSha256Sums(sums, "scrcpy-server-v5.1"), sha1);
+  EXPECT_EQ(ScrcpyServerDownloader::parseSha256Sums(sums, "scrcpy-server-v5.0.1"),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  EXPECT_EQ(ScrcpyServerDownloader::parseSha256Sums(sums, "scrcpy-server-v5.2"), "");
+  EXPECT_EQ(ScrcpyServerDownloader::parseSha256Sums(
+              "1234  scrcpy-server-v5.1\n", "scrcpy-server-v5.1"), "");
+  EXPECT_EQ(ScrcpyServerDownloader::parseSha256Sums(
+              "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  scrcpy-server-v5.1\n",
+              "scrcpy-server-v5.1"), "");
+  EXPECT_EQ(ScrcpyServerDownloader::parseSha256Sums(
+              sha1 + "  scrcpy-server-v5.1\n" +
+              "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  scrcpy-server-v5.1\n",
+              "scrcpy-server-v5.1"), "");
+
+  {
+    TempDirGuard homeDir("/tmp/scrcpy-dl-home-");
+    ASSERT_FALSE(homeDir.path().empty());
+    EnvVarGuard homeGuard("HOME", homeDir.path().c_str());
+    {
+      std::string xdgPath = homeDir.path() + "/xdg_cache///";
+      EnvVarGuard xdgGuard("XDG_CACHE_HOME", xdgPath.c_str());
+      EXPECT_EQ(ScrcpyServerDownloader::defaultCacheDir(),
+                homeDir.path() + "/xdg_cache/tigervnc");
+    }
+    {
+      EnvVarGuard xdgGuard("XDG_CACHE_HOME", "relative/cache");
+      EXPECT_EQ(ScrcpyServerDownloader::defaultCacheDir(),
+                homeDir.path() + "/.cache/tigervnc");
+    }
+  }
+
+  TempDirGuard cacheDir("/tmp/scrcpy-dl-cache-");
+  ASSERT_FALSE(cacheDir.path().empty());
+
+  const std::string emptyFile = cacheDir.path() + "/scrcpy-server-v1.0";
+  const std::string shortFile = cacheDir.path() + "/scrcpy-server-v1.1";
+  const std::string badMagicFile = cacheDir.path() + "/scrcpy-server-v1.2";
+  const std::string validLow = cacheDir.path() + "/scrcpy-server-v5.0.1";
+  const std::string validMid = cacheDir.path() + "/scrcpy-server-v5.2";
+  const std::string validHigh = cacheDir.path() + "/scrcpy-server-v5.10";
+  const std::string symlinkHigh = cacheDir.path() + "/scrcpy-server-v9.9";
+  const std::string nonMatching = cacheDir.path() + "/other-v99.0";
+  const std::string bigFile = cacheDir.path() + "/scrcpy-server-v6.0";
+
+  ASSERT_TRUE(writeBinaryFile(emptyFile, ""));
+  ASSERT_TRUE(writeBinaryFile(shortFile, "PK\x03\x04short"));
+  ASSERT_TRUE(writeBinaryFile(badMagicFile, "NOTZIP0123456789abcdef0123"));
+  ASSERT_TRUE(writeBinaryFile(validLow, "PK\x03\x04valid-scrcpy-jar-5.0.1"));
+  ASSERT_TRUE(writeBinaryFile(validMid, "PK\x03\x04valid-scrcpy-jar-5.2"));
+  ASSERT_TRUE(writeBinaryFile(validHigh, "PK\x03\x04valid-scrcpy-jar-5.10"));
+  ASSERT_TRUE(writeBinaryFile(nonMatching, "PK\x03\x04other-file-payload-12345"));
+  ASSERT_TRUE(writeBinaryFile(bigFile, std::string("PK\x03\x04") + std::string(100, 'x')));
+  ASSERT_EQ(::symlink(validHigh.c_str(), symlinkHigh.c_str()), 0);
+
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidServerJar(emptyFile));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidServerJar(shortFile));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidServerJar(badMagicFile));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidServerJar(symlinkHigh));
+  EXPECT_TRUE(ScrcpyServerDownloader::isValidServerJar(validHigh));
+  EXPECT_FALSE(ScrcpyServerDownloader::isValidServerJar(bigFile, 64));
+
+  EXPECT_EQ(ScrcpyServerDownloader::findLatestCached(cacheDir.path(), 64),
+            validHigh);
+}
+
+#ifdef HAVE_LIBCURL
+TEST(ScrcpyServerDownloaderTest, DownloadsVerifiesCachesAndFallsBackOffline)
+{
+  EnvVarGuard p1("http_proxy", nullptr);
+  EnvVarGuard p2("HTTP_PROXY", nullptr);
+  EnvVarGuard p3("https_proxy", nullptr);
+  EnvVarGuard p4("HTTPS_PROXY", nullptr);
+  EnvVarGuard p5("all_proxy", nullptr);
+  EnvVarGuard p6("ALL_PROXY", nullptr);
+
+  MockReleaseServer mock;
+  ASSERT_TRUE(mock.start());
+
+  TempDirGuard rootDir("/tmp/scrcpy-dl-e2e-");
+  ASSERT_FALSE(rootDir.path().empty());
+  const std::string cacheDir = rootDir.path() + "/nested/cache";
+
+  const std::string payload51 = "PK\x03\x04scrcpy-server-v5.1-payload";
+  const std::string sha51 =
+    "8b8cf9d49f9fc3fb90924c5ced3806b20a3ba3494afa9f60e2cceaf60b23b651";
+  const std::string payload52 = "PK\x03\x04scrcpy-server-v5.2-payload-updated";
+  const std::string sha52 =
+    "cd5add62a3616e7c4adfd506a0857924ca922bdb0e35183c14fec42ebd735a55";
+  const std::string badMagicPayload = "NOTAZIP-scrcpy-server-v5.3-bad-magic";
+  const std::string badMagicSha =
+    "b38337fa85a8a435fc13d0dcc90d1bd07ed80c69c1b67ec5883017a0fed5ad46";
+
+  ScrcpyServerDownloader::Options opts;
+  opts.releasesBaseUrl = mock.baseUrl();
+  opts.cacheDir = cacheDir;
+  opts.httpsOnly = false;
+  opts.connectTimeoutSec = 5;
+  opts.timeoutSec = 10;
+
+  // 1. Fresh download of v5.1 creates nested cacheDir and verifies SHA-256 + magic
+  mock.setLatestRelease("v5.1", sha51 + "  scrcpy-server-v5.1\n", payload51);
+  std::string path51 = ScrcpyServerDownloader::downloadLatest(opts);
+  EXPECT_EQ(path51, cacheDir + "/scrcpy-server-v5.1");
+  EXPECT_EQ(readBinaryFile(path51), payload51);
+  EXPECT_EQ(AdbClient::detectVersionFromPath(path51), "5.1");
+  struct stat st;
+  ASSERT_EQ(::stat(path51.c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 0777, 0644);
+  EXPECT_FALSE(hasTempFilesInDir(cacheDir));
+  EXPECT_EQ(mock.hitCount("/Genymobile/scrcpy/releases/latest"), 1);
+  EXPECT_EQ(mock.hitCount("/cdn/v5.1/scrcpy-server-v5.1"), 1);
+
+  // 2. Second call checks latest tag but reuses cached JAR without re-downloading
+  EXPECT_EQ(ScrcpyServerDownloader::downloadLatest(opts), path51);
+  EXPECT_EQ(mock.hitCount("/Genymobile/scrcpy/releases/latest"), 2);
+  EXPECT_EQ(mock.hitCount("/cdn/v5.1/scrcpy-server-v5.1"), 1);
+  EXPECT_EQ(mock.hitCount("/cdn/v5.1/SHA256SUMS.txt"), 1);
+
+  // 3. Newer release v5.2 is downloaded and cached
+  mock.setLatestRelease("v5.2", sha52 + "  scrcpy-server-v5.2\n", payload52);
+  std::string path52 = ScrcpyServerDownloader::downloadLatest(opts);
+  EXPECT_EQ(path52, cacheDir + "/scrcpy-server-v5.2");
+  EXPECT_EQ(readBinaryFile(path52), payload52);
+  EXPECT_FALSE(hasTempFilesInDir(cacheDir));
+
+  // 4. Invalid JAR magic (even with matching SHA-256) throws and leaves no artifact
+  mock.setLatestRelease("v5.3", badMagicSha + "  scrcpy-server-v5.3\n",
+                        badMagicPayload);
+  EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(opts), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(cacheDir + "/scrcpy-server-v5.3"));
+  EXPECT_FALSE(hasTempFilesInDir(cacheDir));
+
+#ifdef HAVE_NETTLE
+  // 5. SHA-256 mismatch throws and leaves no artifact
+  mock.setLatestRelease("v5.4",
+                        "0000000000000000000000000000000000000000000000000000000000000000  scrcpy-server-v5.4\n",
+                        payload52);
+  EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(opts), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(cacheDir + "/scrcpy-server-v5.4"));
+  EXPECT_FALSE(hasTempFilesInDir(cacheDir));
+
+  // 6. Missing SHA256SUMS.txt throws
+  mock.setLatestRelease("v5.5", "", payload52, 404, 200);
+  EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(opts), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(cacheDir + "/scrcpy-server-v5.5"));
+#endif
+
+  // 7. Asset 404 throws and leaves no artifact
+  mock.setLatestRelease("v5.6", sha52 + "  scrcpy-server-v5.6\n", "", 200, 404);
+  EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(opts), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(cacheDir + "/scrcpy-server-v5.6"));
+  EXPECT_FALSE(hasTempFilesInDir(cacheDir));
+
+  // 8. Oversized payload throws and leaves no artifact
+  std::string bigPayload = "PK\x03\x04" + std::string(60, 'Z');
+  mock.setLatestRelease("v5.7",
+                        "1111111111111111111111111111111111111111111111111111111111111111  scrcpy-server-v5.7\n",
+                        bigPayload, 200, 200);
+  {
+    ScrcpyServerDownloader::Options smallOpts = opts;
+    smallOpts.maxServerBytes = 32;
+    EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(smallOpts), std::runtime_error);
+    EXPECT_FALSE(std::filesystem::exists(cacheDir + "/scrcpy-server-v5.7"));
+    EXPECT_FALSE(hasTempFilesInDir(cacheDir));
+  }
+
+  // 9. Malicious/cross-host redirect location hard-fails without using cache
+  mock.setLatestRelease("v5.8", sha52 + "  scrcpy-server-v5.8\n", payload52);
+  mock.setLatestLocationOverride("https://evil.example/Genymobile/scrcpy/releases/tag/v5.8");
+  EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(opts), std::runtime_error);
+  mock.setLatestLocationOverride("");
+
+  // 10. httpsOnly rejects http:// URL without contacting server or using cache
+  {
+    int hitsBefore = mock.totalHits();
+    ScrcpyServerDownloader::Options strictOpts = opts;
+    strictOpts.httpsOnly = true;
+    EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(strictOpts), std::invalid_argument);
+    EXPECT_EQ(mock.totalHits(), hitsBefore);
+  }
+
+  // 11. Offline fallback uses highest cached version (v5.2), and fails when cache empty
+  mock.stop();
+  EXPECT_EQ(ScrcpyServerDownloader::downloadLatest(opts), path52);
+
+  {
+    ScrcpyServerDownloader::Options emptyOpts = opts;
+    emptyOpts.cacheDir = rootDir.path() + "/nonexistent-offline-cache";
+    EXPECT_THROW(ScrcpyServerDownloader::downloadLatest(emptyOpts), std::runtime_error);
+    EXPECT_FALSE(std::filesystem::exists(emptyOpts.cacheDir));
+  }
+}
+#endif // HAVE_LIBCURL
+
+TEST(ScrcpyServerDownloaderTest, ResolveServerPathPrecedence)
+{
+  EnvVarGuard p1("http_proxy", nullptr);
+  EnvVarGuard p2("HTTP_PROXY", nullptr);
+  EnvVarGuard p3("https_proxy", nullptr);
+  EnvVarGuard p4("HTTPS_PROXY", nullptr);
+  EnvVarGuard p5("all_proxy", nullptr);
+  EnvVarGuard p6("ALL_PROXY", nullptr);
+
+  TempDirGuard tmpDir("/tmp/scrcpy-resolve-");
+  ASSERT_FALSE(tmpDir.path().empty());
+
+  const std::string paramJar = tmpDir.path() + "/param.jar";
+  const std::string envJar = tmpDir.path() + "/env.jar";
+  const std::string stdJar = tmpDir.path() + "/std.jar";
+  ASSERT_TRUE(writeBinaryFile(paramJar, "PK\x03\x04param-jar-content-1234"));
+  ASSERT_TRUE(writeBinaryFile(envJar, "PK\x03\x04env-jar-content-123456"));
+  ASSERT_TRUE(writeBinaryFile(stdJar, "PK\x03\x04std-jar-content-123456"));
+
+  ScrcpyServerDownloader::Options dlOpts;
+  dlOpts.releasesBaseUrl = "http://127.0.0.1:1/unreachable/releases";
+  dlOpts.cacheDir = tmpDir.path() + "/dl_cache";
+  dlOpts.httpsOnly = false;
+  dlOpts.connectTimeoutSec = 2;
+  dlOpts.timeoutSec = 2;
+
+  // 1. Explicit -ScrcpyServer takes highest precedence
+  {
+    StringParamGuard paramGuard(scrcpyServer, paramJar.c_str());
+    EnvVarGuard envGuard("SCRCPY_SERVER_PATH", envJar.c_str());
+    EXPECT_EQ(ScrcpyServer::resolveServerPathForTest({stdJar}, dlOpts), paramJar);
+  }
+
+  // 2. Missing explicit -ScrcpyServer throws without falling back
+  {
+    std::string missingJar = tmpDir.path() + "/does-not-exist.jar";
+    StringParamGuard paramGuard(scrcpyServer, missingJar.c_str());
+    EnvVarGuard envGuard("SCRCPY_SERVER_PATH", envJar.c_str());
+    EXPECT_THROW(ScrcpyServer::resolveServerPathForTest({stdJar}, dlOpts),
+                 core::posix_error);
+  }
+
+  // 3. Empty -ScrcpyServer checks SCRCPY_SERVER_PATH before standard paths
+  {
+    StringParamGuard paramGuard(scrcpyServer, "");
+    EnvVarGuard envGuard("SCRCPY_SERVER_PATH", envJar.c_str());
+    EXPECT_EQ(ScrcpyServer::resolveServerPathForTest({stdJar}, dlOpts), envJar);
+  }
+
+  // 4. Unset SCRCPY_SERVER_PATH checks standard search paths before downloading
+  {
+    StringParamGuard paramGuard(scrcpyServer, "");
+    EnvVarGuard envGuard("SCRCPY_SERVER_PATH", nullptr);
+    EXPECT_EQ(ScrcpyServer::resolveServerPathForTest(
+                {tmpDir.path() + "/missing", stdJar}, dlOpts),
+              stdJar);
+  }
+
+  // 5. When no local path exists, falls back to downloading (or throws clear message)
+#ifdef HAVE_LIBCURL
+  {
+    MockReleaseServer mock;
+    ASSERT_TRUE(mock.start());
+    const std::string payload = "PK\x03\x04scrcpy-server-v5.1-payload";
+    const std::string sha =
+      "8b8cf9d49f9fc3fb90924c5ced3806b20a3ba3494afa9f60e2cceaf60b23b651";
+    mock.setLatestRelease("v5.1", sha + "  scrcpy-server-v5.1\n", payload);
+
+    ScrcpyServerDownloader::Options liveOpts = dlOpts;
+    liveOpts.releasesBaseUrl = mock.baseUrl();
+    StringParamGuard paramGuard(scrcpyServer, "");
+    EnvVarGuard envGuard("SCRCPY_SERVER_PATH", nullptr);
+    std::string resolved = ScrcpyServer::resolveServerPathForTest({}, liveOpts);
+    EXPECT_EQ(resolved, liveOpts.cacheDir + "/scrcpy-server-v5.1");
+    EXPECT_EQ(readBinaryFile(resolved), payload);
+  }
+#else
+  {
+    StringParamGuard paramGuard(scrcpyServer, "");
+    EnvVarGuard envGuard("SCRCPY_SERVER_PATH", nullptr);
+    try {
+      ScrcpyServer::resolveServerPathForTest({}, dlOpts);
+      FAIL() << "Expected std::runtime_error";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("-ScrcpyServer"), std::string::npos);
+    }
+  }
+#endif
 }

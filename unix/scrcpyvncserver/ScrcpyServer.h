@@ -19,12 +19,17 @@
 #ifndef __SCRCPYVNCSERVER_SCRCPYSERVER_H__
 #define __SCRCPYVNCSERVER_SCRCPYSERVER_H__
 
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/time.h>
 
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +38,7 @@
 #include <rfb/Blacklist.h>
 
 #include "ScrcpyControl.h"
+#include "ScrcpyServerDownloader.h"
 #include "ScrcpyStream.h"
 
 namespace network {
@@ -46,6 +52,7 @@ namespace rfb {
 }
 
 class ScrcpyClient;
+class ScrcpyVideoDecoder;
 
 class ScrcpyServer : public ScrcpyStream::Callbacks,
                      public ScrcpyControl::Callbacks,
@@ -65,6 +72,9 @@ public:
                             const std::string& deviceName);
   void setAdbTargetForTest(const std::string& host, int port,
                            const std::string& serial);
+  static std::string resolveServerPathForTest(
+    const std::vector<std::string>& searchPaths,
+    const ScrcpyServerDownloader::Options& downloadOptions);
 
   // Main poll() event loop. Runs until caughtSignal becomes true or
   // terminate() is called.
@@ -94,6 +104,7 @@ public:
   void clearBlacklist(const char* address);
   void noteClientActivity();
   void clientRequestsKeyFrame(ScrcpyClient* client);
+  void sendTranscodedVideo(ScrcpyClient* client);
   void clientPointerEvent(ScrcpyClient* client,
                           int x, int y, uint16_t buttonMask);
   void clientKeyEvent(uint32_t keysym, uint32_t keycode, bool down);
@@ -124,6 +135,10 @@ private:
   std::string resolveServerPath() const;
   std::string buildServerCommand(const std::string& version) const;
   void requestVideoReset();
+#ifdef HAVE_LIBAV
+  bool decodeVideoFrame(const uint8_t* data, size_t len,
+                        bool isKeyFrame, bool hasInlineSpsPps);
+#endif
   bool drainShellOutput();
   void shutdownScrcpy();
 
@@ -149,6 +164,11 @@ private:
   std::vector<uint8_t> lastIdrFrame_;
   bool lastIdrHasInlineSpsPps_;
   bool lastIdrValid_;
+
+#ifdef HAVE_LIBAV
+  std::unique_ptr<ScrcpyVideoDecoder> videoDecoder_;
+  uint64_t decodedFrameSerial_ = 0;
+#endif
 
   struct timeval lastResetReq_;
   bool hasResetReq_;

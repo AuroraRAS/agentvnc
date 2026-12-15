@@ -1,6 +1,6 @@
 .TH SCRCPYVNCSERVER 1 "" "TigerVNC" "TigerVNC Manual"
 .SH NAME
-scrcpyvncserver \- TigerVNC server bridging scrcpy H.264 streams with zero transcoding
+scrcpyvncserver \- TigerVNC server for Android devices using scrcpy
 .SH SYNOPSIS
 .B scrcpyvncserver
 .RI [ options ]
@@ -10,19 +10,25 @@ scrcpyvncserver \- TigerVNC server bridging scrcpy H.264 streams with zero trans
 .B scrcpyvncserver
 bridges an Android device running
 .B scrcpy-server
-to VNC viewers using the RFB Open H.264 encoding (encoding 50) without
-host-side decoding, color-space conversion, or re-encoding.
+to VNC viewers. It passes the video through directly to viewers that
+advertise RFB Open H.264 (encoding 50).
 .PP
-It connects directly to the local ADB daemon (127.0.0.1:5037 by default)
+The server connects directly to the local ADB daemon (127.0.0.1:5037 by default)
 via \fBhost:transport:<serial>\fP and \fBlocalabstract:scrcpy\fP with
 \fBTCP_NODELAY\fP enabled, strips scrcpy's 12-byte packet header, and uses
 scatter-gather I/O to prepend RFB Open H.264 headers directly
 to the raw Annex-B NAL payload.
 .PP
-Viewers must support Open H.264 encoding (50). To follow Android display
-resizes, they must also support DesktopSize (\-223) or ExtendedDesktopSize
-(\-308). ContinuousUpdates (\-313) lets the server stream frames without
-waiting for individual update requests. With an H.264-enabled
+With FFmpeg support enabled at build time (\fBENABLE_H264\fP), the server
+decodes video locally for viewers that omit Open H.264. It uses the negotiated
+RFB pixel format and the standard TigerVNC encoders (Raw, RRE, Hextile, Tight,
+ZRLE, and JPEG).
+Raw is available by default, including for viewers that omit SetEncodings.
+Builds without FFmpeg support require an Open H.264 viewer.
+.PP
+To follow Android display resizes, viewers need DesktopSize (\-223) or
+ExtendedDesktopSize (\-308). ContinuousUpdates (\-313) lets the server stream
+frames without waiting for individual update requests. With an H.264-enabled
 \fBvncviewer\fP(1), use \fB\-AutoSelect=0 \-PreferredEncoding=H.264\fP.
 .PP
 When \fB\-FileTransfer\fP is enabled (the default), \fBscrcpyvncserver\fP also
@@ -46,8 +52,12 @@ parameter list.
 .TP
 .BI \-ScrcpyServer " path"
 Use this server JAR when launching scrcpy on the selected Android device.
-If omitted, the server checks \fBSCRCPY_SERVER_PATH\fP and standard
-installation paths.
+If omitted or empty, the server checks \fBSCRCPY_SERVER_PATH\fP and standard
+installation paths, and otherwise downloads the latest release from
+\fBhttps://github.com/Genymobile/scrcpy/releases\fP into
+\fI$XDG_CACHE_HOME/tigervnc\fP (or \fI$HOME/.cache/tigervnc\fP), reusing a
+matching cached copy, falling back to the newest cached copy if GitHub cannot
+be reached, and verifying \fBSHA256SUMS.txt\fP when built with Nettle.
 .TP
 .BI \-ScrcpyVersion " version"
 Specify the server version. In attach mode, specify this for versions

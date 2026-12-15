@@ -61,7 +61,7 @@ core::BoolParameter
              false);
 core::StringParameter
   scrcpyServer("ScrcpyServer",
-               _("Path to scrcpy-server jar on the host"), "");
+               _("Path to scrcpy-server jar on the host (empty searches standard paths or downloads latest)"), "");
 core::StringParameter
   scrcpyVersion("ScrcpyVersion",
                 _("scrcpy-server version (auto-detected when launching if empty)"), "");
