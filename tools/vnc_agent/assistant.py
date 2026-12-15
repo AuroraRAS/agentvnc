@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import ssl
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -58,8 +59,10 @@ class ResearchAssistantWorker:
         log_dir: Optional[str] = None,
         interactions_url: str = INTERACTIONS_URL,
         poll_interval: float = 0.25,
+        tls_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.api_key = api_key
+        self.tls_context = tls_context
         self.workspace = workspace
         self.coordinator = coordinator
         self.file_search_client = file_search_client
@@ -88,6 +91,7 @@ class ResearchAssistantWorker:
             generation_config=gen_cfg,
             base_url=interactions_url,
             timeout=90.0,
+            tls_context=self.tls_context,
         )
 
     def _log_trace(self, entry: Dict[str, Any]) -> None:
@@ -166,6 +170,7 @@ class ResearchAssistantWorker:
             system_instruction=instruction,
             base_url=self.interactions_url,
             timeout=90.0,
+            tls_context=self.tls_context,
         )
         resp = client.create(
             input_payload=[{"type": "text", "text": query}],

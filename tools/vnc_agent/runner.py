@@ -8,6 +8,7 @@ import os
 import select
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -300,6 +301,10 @@ def run_agent(args: argparse.Namespace) -> int:
     skipped_actions.update(VNC_UNAVAILABLE_FUNCTIONS)
 
     api_key = load_api_key(args.api_key_file)
+    tls_context = None
+    if getattr(args, "rsa2048", False):
+        tls_context = ssl.create_default_context()
+        tls_context.set_ciphers("DEFAULT@SECLEVEL=2")
     log_dir = os.path.abspath(args.log_dir) if args.log_dir else None
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)
@@ -326,9 +331,10 @@ def run_agent(args: argparse.Namespace) -> int:
     if assistant_enabled:
         raw_asst_thinking = str(getattr(args, "assistant_thinking_level", "default") or "default")
         asst_thinking: Optional[str] = None if raw_asst_thinking == "default" else raw_asst_thinking
-        fs_client = FileSearchClient(api_key=api_key)
+        fs_client = FileSearchClient(api_key=api_key, tls_context=tls_context)
         assistant_worker = ResearchAssistantWorker(
             api_key=api_key,
+            tls_context=tls_context,
             workspace=workspace,
             coordinator=coordinator,
             file_search_client=fs_client,
@@ -570,6 +576,7 @@ def run_agent(args: argparse.Namespace) -> int:
 
             llm = InteractionsClient(
                 api_key=api_key,
+                tls_context=tls_context,
                 model=args.model,
                 tools=tools,
                 system_instruction=system_instruction,
@@ -1386,6 +1393,10 @@ def main() -> int:
         "--api-key-file",
         default=os.path.join(REPO_ROOT, "gemini.key"),
         help="Path to Gemini API key file",
+    )
+    parser.add_argument(
+        "--rsa2048", action="store_true",
+        help="Use OpenSSL security level 2 for Gemini HTTPS requests to allow RSA-2048 certificates",
     )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Gemini model name supporting computer_use")
     parser.add_argument("--max-turns", type=int, default=20, help="Maximum agent tool turns per task")
