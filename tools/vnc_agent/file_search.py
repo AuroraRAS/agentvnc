@@ -3,6 +3,7 @@
 import json
 import mimetypes
 import os
+import ssl
 import re
 import threading
 import time
@@ -104,11 +105,13 @@ class FileSearchClient:
         api_base: str = GENAI_API_BASE,
         upload_base: str = GENAI_UPLOAD_BASE,
         timeout: float = 60.0,
+        tls_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.api_key = api_key
         self.api_base = api_base.rstrip("/")
         self.upload_base = upload_base.rstrip("/")
         self.timeout = float(timeout)
+        self.tls_context = tls_context
 
     def _request_json(
         self,
@@ -129,7 +132,7 @@ class FileSearchClient:
         for attempt in range(3):
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=self.timeout, context=self.tls_context) as resp:
                     raw = resp.read().decode("utf-8")
                 if not raw.strip():
                     return {}
@@ -276,7 +279,7 @@ class FileSearchClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(start_req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(start_req, timeout=self.timeout, context=self.tls_context) as resp:
                 upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
         except urllib.error.HTTPError as e:
             try:
@@ -299,7 +302,7 @@ class FileSearchClient:
         }
         put_req = urllib.request.Request(upload_url, data=file_bytes, headers=put_headers, method="POST")
         try:
-            with urllib.request.urlopen(put_req, timeout=max(self.timeout, 120.0)) as resp:
+            with urllib.request.urlopen(put_req, timeout=max(self.timeout, 120.0), context=self.tls_context) as resp:
                 raw_op = resp.read().decode("utf-8")
                 op = json.loads(raw_op)
         except urllib.error.HTTPError as e:

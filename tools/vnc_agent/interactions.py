@@ -2,6 +2,7 @@
 
 import json
 import os
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -106,6 +107,7 @@ class InteractionsClient:
         generation_config: Optional[Dict[str, Any]] = None,
         base_url: str = INTERACTIONS_URL,
         timeout: float = 90.0,
+        tls_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.api_key = api_key
         self.model = model
@@ -114,6 +116,7 @@ class InteractionsClient:
         self.default_generation_config: Dict[str, Any] = dict(generation_config or {})
         self.base_url = base_url
         self.timeout = float(timeout)
+        self.tls_context = tls_context
 
     def create(
         self,
@@ -153,7 +156,7 @@ class InteractionsClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=self.timeout, context=self.tls_context) as resp:
                     raw_resp = resp.read().decode("utf-8")
                 try:
                     interaction = json.loads(raw_resp)
