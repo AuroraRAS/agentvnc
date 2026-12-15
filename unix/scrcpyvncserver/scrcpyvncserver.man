@@ -52,8 +52,12 @@ parameter list.
 .TP
 .BI \-ScrcpyServer " path"
 Use this server JAR when launching scrcpy on the selected Android device.
-If omitted, the server checks \fBSCRCPY_SERVER_PATH\fP and standard
-installation paths.
+If omitted or empty, the server checks \fBSCRCPY_SERVER_PATH\fP and standard
+installation paths, and otherwise downloads the latest release from
+\fBhttps://github.com/Genymobile/scrcpy/releases\fP into
+\fI$XDG_CACHE_HOME/tigervnc\fP (or \fI$HOME/.cache/tigervnc\fP), reusing a
+matching cached copy, falling back to the newest cached copy if GitHub cannot
+be reached, and verifying \fBSHA256SUMS.txt\fP when built with Nettle.
 .TP
 .BI \-ScrcpyVersion " version"
 Specify the server version. In attach mode, specify this for versions

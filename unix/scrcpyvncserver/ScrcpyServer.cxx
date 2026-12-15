@@ -23,6 +23,7 @@
 #include "ScrcpyServer.h"
 #include "AdbClient.h"
 #include "ScrcpyClient.h"
+#include "ScrcpyServerDownloader.h"
 #include "parameters.h"
 
 #ifdef HAVE_LIBAV
@@ -127,7 +128,11 @@ void ScrcpyServer::shutdownScrcpy()
   }
 }
 
-std::string ScrcpyServer::resolveServerPath() const
+namespace {
+
+std::string resolveServerPathWithOptions(
+  const std::vector<std::string>& searchPaths,
+  const ScrcpyServerDownloader::Options& downloadOptions)
 {
   std::string configured = static_cast<const char*>(scrcpyServer);
   if (!configured.empty()) {
@@ -143,20 +148,46 @@ std::string ScrcpyServer::resolveServerPath() const
   if (envPath && envPath[0] != '\0' && ::access(envPath, R_OK) == 0)
     return envPath;
 
-  static const char* kSearchPaths[] = {
+  for (const std::string& p : searchPaths) {
+    if (!p.empty() && ::access(p.c_str(), R_OK) == 0)
+      return p;
+  }
+
+  try {
+    return ScrcpyServerDownloader::downloadLatest(downloadOptions);
+  } catch (const std::exception& e) {
+    throw std::runtime_error(
+      core::format("Cannot find scrcpy-server jar locally and failed to "
+                   "download latest release: %s; pass -ScrcpyServer <path> "
+                   "or set SCRCPY_SERVER_PATH",
+                   e.what()));
+  }
+}
+
+} // namespace
+
+std::string ScrcpyServer::resolveServerPath() const
+{
+  static const char* const kSearchPaths[] = {
     "/usr/share/scrcpy/scrcpy-server",
     "/usr/local/share/scrcpy/scrcpy-server",
     "/opt/scrcpy/scrcpy-server",
     "/usr/share/scrcpy/scrcpy-server.jar",
     "/usr/local/share/scrcpy/scrcpy-server.jar",
   };
-  for (const char* p : kSearchPaths) {
-    if (::access(p, R_OK) == 0)
-      return p;
-  }
+  std::vector<std::string> paths;
+  paths.reserve(sizeof(kSearchPaths) / sizeof(kSearchPaths[0]));
+  for (const char* p : kSearchPaths)
+    paths.push_back(p);
 
-  throw std::runtime_error(
-    "Cannot find scrcpy-server jar; pass -ScrcpyServer <path> or set SCRCPY_SERVER_PATH");
+  return resolveServerPathWithOptions(paths, ScrcpyServerDownloader::Options());
+}
+
+std::string ScrcpyServer::resolveServerPathForTest(
+  const std::vector<std::string>& searchPaths,
+  const ScrcpyServerDownloader::Options& downloadOptions)
+{
+  return resolveServerPathWithOptions(searchPaths, downloadOptions);
 }
 
 std::string ScrcpyServer::buildServerCommand(const std::string& version) const

@@ -11,11 +11,26 @@ add_library(scrcpyvncserver_core STATIC
   ZeroCopyOutStream.cxx
   ScrcpyClient.cxx
   ScrcpyServer.cxx
+  ScrcpyServerDownloader.cxx
   parameters.cxx
 )
 
 target_include_directories(scrcpyvncserver_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(scrcpyvncserver_core PUBLIC rfbserver rfb network rdr core pthread)
+
+find_package(CURL QUIET)
+if(CURL_FOUND)
+  target_compile_definitions(scrcpyvncserver_core PUBLIC HAVE_LIBCURL)
+  target_include_directories(scrcpyvncserver_core SYSTEM PRIVATE ${CURL_INCLUDE_DIRS})
+  target_link_libraries(scrcpyvncserver_core PRIVATE ${CURL_LIBRARIES})
+else()
+  message(STATUS "CURL NOT found. Automatic scrcpy-server download disabled.")
+endif()
+
+if(NETTLE_FOUND)
+  target_include_directories(scrcpyvncserver_core SYSTEM PRIVATE ${NETTLE_INCLUDE_DIRS})
+  target_link_libraries(scrcpyvncserver_core PRIVATE ${NETTLE_LIBRARIES})
+endif()
 
 if(HAVE_LIBAV)
   target_sources(scrcpyvncserver_core PRIVATE ScrcpyVideoDecoder.cxx)

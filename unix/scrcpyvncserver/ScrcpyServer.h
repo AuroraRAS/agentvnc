@@ -38,6 +38,7 @@
 #include <rfb/Blacklist.h>
 
 #include "ScrcpyControl.h"
+#include "ScrcpyServerDownloader.h"
 #include "ScrcpyStream.h"
 
 namespace network {
@@ -71,6 +72,9 @@ public:
                             const std::string& deviceName);
   void setAdbTargetForTest(const std::string& host, int port,
                            const std::string& serial);
+  static std::string resolveServerPathForTest(
+    const std::vector<std::string>& searchPaths,
+    const ScrcpyServerDownloader::Options& downloadOptions);
 
   // Main poll() event loop. Runs until caughtSignal becomes true or
   // terminate() is called.
