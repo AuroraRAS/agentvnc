@@ -93,6 +93,9 @@ public:
   void grabKeyboard();
   void ungrabKeyboard();
 
+  // Display a temporary status message in the window overlay
+  void showOverlayMessage(const char* text) { addOverlayTip("%s", text); }
+
   // Display / DPI helpers
   int currentScreenNum() const;
   float uiScale() const;
