@@ -234,12 +234,13 @@ integration test), and ``python3 tools/test_agent_workspace_assistant.py`` for
 offline unit tests of the local workspace, persistent memory, remote transfers,
 Gemini File Search client, and asynchronous Research Assistant coordination.
 
-TypeSafe System One Visual Tools
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+System One Visual Tools
+~~~~~~~~~~~~~~~~~~~~~~~
 
 The Gemini desktop agent can delegate visual checks and bounded sequences
 of GUI actions to the host.  The host sends desktop frames or crops with
-visual questions to the TypeSafe System One API.  It evaluates the answers
+visual questions to the TypeSafe System One API or the `Gemini Decisions API
+<https://aistudio.google.com/docs/decisions-api>`_.  It evaluates the answers
 and runs the configured actions through ``-AgentSocket``.  Gemini receives
 a compact result with any circuit breaker reason and up to two images so
 it can inspect the current state before continuing.  The local trace keeps
@@ -265,20 +266,55 @@ thinking level.  The same breaker on consecutive turns can trigger the
 configured recovery thinking level.
 
 With custom tools enabled, the agent enables System One when it finds a
-TypeSafe API key.  Store the key in ``typesafe.key`` in the repository root
-or set ``TYPESAFE_API_KEY``.  Use ``--typesafe-key-file <path>`` to choose a
-different file.  The runner checks the file before the environment
-variable.  Pass ``--system-one`` to require a key at startup or
-``--no-system-one`` to disable the tools.  ``--system-one-model <id>`` and
-``--system-one-url <url>`` override the default model (``jev-latest``) and
-endpoint.  The ``system_one`` field in the startup banner shows whether the
-tools are active.  Pillow, NumPy, and SciPy are optional at runtime.
+TypeSafe API key (or when ``--system-one-provider gemini`` is selected).  Store
+a TypeSafe key in ``typesafe.key`` in the repository root or set
+``TYPESAFE_API_KEY``; use ``--typesafe-key-file <path>`` to choose a different
+file (checked before the environment variable).  Pass ``--system-one`` to
+require a key at startup or ``--no-system-one`` to disable the tools.
+
+Use ``--system-one-provider {auto,typesafe,gemini}`` to select the backend:
+
+* ``typesafe`` (default when ``auto`` sees no Gemini Decision model or URL)
+  uses ``jev-latest`` and ``https://api.typesafe.ai/v1/systemone``.
+* ``gemini`` uses the Gemini Decisions API (``gemini-decision-2`` by default,
+  or ``gemini-decision-1``) at
+  ``https://generativelanguage.googleapis.com/v1beta/decisions``, reusing
+  ``--api-key-file`` / ``GEMINI_API_KEY`` and ``--rsa2048``.  ``auto`` infers
+  ``gemini`` when ``--system-one-model`` starts with ``gemini-decision`` or
+  ``--system-one-url`` targets ``generativelanguage.googleapis.com`` or ends
+  with ``/decisions``.
+
+``--system-one-model <id>`` and ``--system-one-url <url>`` override the
+provider defaults, and ``--system-one-image-resolution
+{default,low,medium,high,ultra_high}`` sets the media resolution on Gemini
+Decisions image blocks.  The ``system_one`` field in the startup banner shows
+the active provider and model.  Pillow, NumPy, and SciPy are optional at
+runtime.
+
+Gemini Decisions evaluates ``noul``, ``choice``, and ``score`` questions in a
+single pass with zero output tokens (``noul`` covers the full ``[0, 1]`` range
+on ``gemini-decision-2``) and does not support ``box`` localization.  As a
+result, ``wait_until`` ``locate_box``, ``loop_until`` ``click_target_box``,
+``batch_apply`` ``dynamic_box`` / ``click_target_box``, and writable
+``reconcile_ui_state`` fields require TypeSafe; with Gemini Decisions, use
+caller-supplied ROIs, ``on_match.mode='action'``, ``batch_apply``
+``click_relative`` / ``noop_collect``, and ``reconcile_ui_state`` with
+``risk_level='read_only'``.
 
 This example uses the Gemini and TypeSafe key files in the repository root.
 
 .. code-block:: sh
 
   python3 tools/vnc_computer_use_agent.py --vnc-host localhost:5901 --system-one \
+      --prompt "Wait for the status panel to show Ready, then report it."
+
+To run System One against Gemini Decisions (``gemini-decision-2``) without a
+TypeSafe key:
+
+.. code-block:: sh
+
+  python3 tools/vnc_computer_use_agent.py --vnc-host localhost:5901 \
+      --system-one-provider gemini --system-one-model gemini-decision-2 \
       --prompt "Wait for the status panel to show Ready, then report it."
 
 Run ``python3 -m unittest discover -s tools -p 'test_agent_*.py'`` for the
