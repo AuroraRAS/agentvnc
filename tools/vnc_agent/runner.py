@@ -26,6 +26,7 @@ from .constants import (
     CUSTOM_FUNCTION_DECLARATIONS,
     DEFAULT_ASSISTANT_MODEL,
     DEFAULT_COMPUTER_USE_ENVIRONMENT,
+    DEFAULT_GEMINI_DECISION_MODEL,
     DEFAULT_MODEL,
     DEFAULT_SYSTEM_ONE_MODEL,
     DEFAULT_VNCVIEWER,
@@ -33,6 +34,7 @@ from .constants import (
     FILE_FUNCTION_DECLARATIONS,
     FTP_PROTOCOLS,
     FTP_SYSTEM_INSTRUCTION,
+    GEMINI_DECISIONS_URL,
     PREDEFINED_FUNCTIONS_BY_ENVIRONMENT,
     READ_ONLY_FUNCTIONS,
     RECOVERY_THINKING_LEVELS,
@@ -42,6 +44,9 @@ from .constants import (
     SYSTEM_INSTRUCTION,
     SYSTEM_ONE_FUNCTION_DECLARATIONS,
     SYSTEM_ONE_FUNCTION_NAMES,
+    SYSTEM_ONE_IMAGE_RESOLUTIONS,
+    SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION,
+    SYSTEM_ONE_PROVIDERS,
     SYSTEM_ONE_SYSTEM_INSTRUCTION,
     THINKING_LEVELS,
     TYPESAFE_SYSTEM_ONE_URL,
@@ -77,6 +82,7 @@ from .interactions import (
 from .system_one_client import (
     SystemOneClient,
     load_typesafe_api_key,
+    resolve_system_one_config,
     try_load_typesafe_api_key,
 )
 from .system_one_fsm import SystemOneHostEngine
@@ -115,11 +121,13 @@ def build_tools_config(
     enable_coord_tools: bool = False,
     enable_system_one_tools: bool = False,
     environment: str = DEFAULT_COMPUTER_USE_ENVIRONMENT,
+    system_one_supports_box: bool = True,
+    enable_prompt_injection_detection: bool = True,
 ) -> List[Dict[str, Any]]:
     cu_cfg: Dict[str, Any] = {
         "type": "computer_use",
         "environment": environment,
-        "enable_prompt_injection_detection": True,
+        "enable_prompt_injection_detection": bool(enable_prompt_injection_detection),
     }
     unavailable_actions = (
         name for name in PREDEFINED_FUNCTIONS_BY_ENVIRONMENT[environment] if name in VNC_UNAVAILABLE_FUNCTIONS
@@ -142,7 +150,49 @@ def build_tools_config(
     if enable_coord_tools:
         tools.extend(copy.deepcopy(COORDINATION_FUNCTION_DECLARATIONS))
     if enable_system_one_tools:
-        tools.extend(copy.deepcopy(SYSTEM_ONE_FUNCTION_DECLARATIONS))
+        s1_decls = copy.deepcopy(SYSTEM_ONE_FUNCTION_DECLARATIONS)
+        if not system_one_supports_box:
+            for decl in s1_decls:
+                name = decl.get("name")
+                props = (decl.get("parameters") or {}).get("properties") or {}
+                if name == "wait_until":
+                    props.pop("locate_box", None)
+                elif name == "loop_until" and "on_match" in props:
+                    props["on_match"]["description"] = "{mode: none|action, action?: HostAction}"
+                elif name == "batch_apply":
+                    if "item_action" in props:
+                        props["item_action"]["description"] = "noop_collect or click_relative."
+                    if "locate_mode" in props:
+                        props["locate_mode"]["description"] = "fixed_slots."
+                    if "target_description" in props:
+                        props["target_description"]["description"] = (
+                            "Label of target control inside each slot (for verification/safety)."
+                        )
+                    props.pop("dynamic_box_prompts", None)
+                elif name == "reconcile_ui_state":
+                    decl["description"] = "Verify form controls in read-only mode (no desktop input)."
+                    for write_param in (
+                        "allow_scroll",
+                        "scroll_action",
+                        "max_scroll_steps",
+                        "blur_action",
+                        "neutral_blur_point",
+                        "max_reconcile_passes",
+                        "max_retries_per_field",
+                        "settle_delay_ms",
+                        "relayout_timeout_ms",
+                        "relayout_poll_interval_ms",
+                        "max_total_actions",
+                    ):
+                        props.pop(write_param, None)
+                    if "fields" in props:
+                        props["fields"]["description"] = (
+                            "Targets: [{id, control_type, locator_prompt, desired_value, roi, match_mode?, "
+                            "options?, error_roi?, validation_error_prompt?, min_confidence?}]."
+                        )
+                    if "risk_level" in props:
+                        props["risk_level"]["description"] = "Required: read_only."
+        tools.extend(s1_decls)
     return tools
 
 
@@ -185,6 +235,75 @@ def system_one_model_result(result: Dict[str, Any]) -> Dict[str, Any]:
             }
         compact["outcome"] = model_outcome
     return compact
+
+
+GUI_COMPACT_RESULT_ACTIONS = frozenset(
+    {
+        "click",
+        "double_click",
+        "triple_click",
+        "middle_click",
+        "right_click",
+        "mouse_down",
+        "mouse_up",
+        "move",
+        "drag_and_drop",
+        "scroll",
+        "type",
+        "press_key",
+        "key_down",
+        "key_up",
+        "hotkey",
+        "long_press",
+        "go_back",
+        "go_forward",
+        "wait",
+        "take_screenshot",
+        "click_and_type",
+        "paste_text_at",
+        "clipboard_set",
+    }
+)
+
+
+def action_model_result(
+    fname: str,
+    result: Dict[str, Any],
+    *,
+    turn_frame_changed: bool = True,
+) -> Dict[str, Any]:
+    """Return a compact model-facing result for GUI actuation tools; keep full details in trace.jsonl."""
+    if "error" in result or fname not in GUI_COMPACT_RESULT_ACTIONS:
+        return result
+    compact: Dict[str, Any] = {}
+    for key in (
+        "status",
+        "safety_acknowledgement",
+        "reason",
+        "note",
+        "user_notes",
+        "peer_notification",
+        "new_size",
+        "human_actions",
+        "text_verified",
+    ):
+        if key in result and result[key] is not None:
+            compact[key] = result[key]
+    if fname == "paste_text_at" and result.get("text_verified") is False and "press_enter" in result:
+        compact["press_enter"] = result["press_enter"]
+    if fname == "clipboard_set" and "pasted" in result:
+        compact["pasted"] = result["pasted"]
+    ver = result.get("verification")
+    if isinstance(ver, dict):
+        if ver.get("resized"):
+            compact["resized"] = True
+            if "width" in ver:
+                compact["width"] = ver["width"]
+            if "height" in ver:
+                compact["height"] = ver["height"]
+        elif not turn_frame_changed and ver.get("frame_changed") is False:
+            compact["frame_changed"] = False
+    return compact or result
 
 
 def is_sandboxed_local_target(vnc_host: str, socket_path: Optional[str] = None) -> bool:
@@ -536,18 +655,41 @@ def run_agent(args: argparse.Namespace) -> int:
             no_s1 = bool(getattr(args, "no_system_one", False))
             require_s1 = bool(getattr(args, "system_one", False))
             s1_key_file = getattr(args, "typesafe_key_file", None)
-            s1_model = str(getattr(args, "system_one_model", DEFAULT_SYSTEM_ONE_MODEL) or DEFAULT_SYSTEM_ONE_MODEL)
-            s1_url = str(getattr(args, "system_one_url", TYPESAFE_SYSTEM_ONE_URL) or TYPESAFE_SYSTEM_ONE_URL)
+            s1_provider, s1_model, s1_url = resolve_system_one_config(
+                getattr(args, "system_one_provider", None),
+                getattr(args, "system_one_model", None),
+                getattr(args, "system_one_url", None),
+            )
+            raw_s1_res = str(getattr(args, "system_one_image_resolution", "default") or "default").strip().lower()
+            s1_image_resolution: Optional[str] = None if raw_s1_res == "default" else raw_s1_res
             s1_key: Optional[str] = None
             if (enable_custom_tools and not no_s1) or require_s1:
-                s1_key = load_typesafe_api_key(s1_key_file) if require_s1 else try_load_typesafe_api_key(s1_key_file)
+                if s1_provider == "gemini":
+                    s1_key = api_key
+                elif require_s1:
+                    try:
+                        s1_key = load_typesafe_api_key(s1_key_file)
+                    except FileNotFoundError as exc:
+                        raise FileNotFoundError(
+                            f"{exc}. Pass --system-one-provider gemini to use the Gemini Decisions API with GEMINI_API_KEY."
+                        ) from None
+                else:
+                    s1_key = try_load_typesafe_api_key(s1_key_file)
 
             system_one_engine: Optional[SystemOneHostEngine] = None
             if s1_key:
-                s1_client = SystemOneClient(api_key=s1_key, model=s1_model, base_url=s1_url)
+                s1_client = SystemOneClient(
+                    api_key=s1_key,
+                    model=s1_model,
+                    base_url=s1_url,
+                    provider=s1_provider,
+                    tls_context=(tls_context if s1_provider == "gemini" else None),
+                    image_resolution=s1_image_resolution,
+                )
                 system_one_engine = SystemOneHostEngine(executor=executor, s1_client=s1_client)
                 executor.system_one_engine = system_one_engine
             enable_system_one_tools = system_one_engine is not None
+            system_one_supports_box = bool(system_one_engine is not None and system_one_engine.supports_box)
 
             instruction_parts = [SYSTEM_INSTRUCTION]
             if environment in ENVIRONMENT_SYSTEM_INSTRUCTIONS:
@@ -560,8 +702,11 @@ def run_agent(args: argparse.Namespace) -> int:
                 instruction_parts.append(COORDINATION_SYSTEM_INSTRUCTION)
             if enable_system_one_tools:
                 instruction_parts.append(SYSTEM_ONE_SYSTEM_INSTRUCTION)
+                if not system_one_supports_box:
+                    instruction_parts.append(SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION)
             system_instruction = "\n".join(instruction_parts)
 
+            enable_prompt_injection_detection = not bool(getattr(args, "no_prompt_injection_detection", False))
             tools = build_tools_config(
                 strict_safety=bool(args.strict_safety),
                 excluded_actions=excluded_actions,
@@ -571,7 +716,9 @@ def run_agent(args: argparse.Namespace) -> int:
                 enable_remote_transfer_tools=enable_remote_transfer_tools,
                 enable_coord_tools=enable_coord_tools,
                 enable_system_one_tools=enable_system_one_tools,
+                system_one_supports_box=system_one_supports_box,
                 environment=environment,
+                enable_prompt_injection_detection=enable_prompt_injection_detection,
             )
 
             llm = InteractionsClient(
@@ -590,13 +737,18 @@ def run_agent(args: argparse.Namespace) -> int:
                 if assistant_worker is not None
                 else "off"
             )
-            s1_banner = f"on ({s1_model})" if enable_system_one_tools else "off"
+            if enable_system_one_tools:
+                res_suffix = f", res={s1_image_resolution}" if (s1_provider == "gemini" and s1_image_resolution) else ""
+                s1_banner = f"on ({s1_provider}:{s1_model}{res_suffix})"
+            else:
+                s1_banner = "off"
             print(
                 f"Session config: model={args.model} | environment={environment} | thinking={raw_base_thinking} "
                 f"(recovery={raw_rec_thinking}) | custom_tools={'on' if enable_custom_tools else 'off'} "
                 f"| file_tools={'on' if enable_file_tools else 'off'} | ftp={ftp_banner} "
                 f"| workspace={workspace.root} | assistant={asst_banner} | system_one={s1_banner} "
-                f"| excluded={tools[0].get('excluded_predefined_functions', 'none')} | prompt_injection_detection=on "
+                f"| excluded={tools[0].get('excluded_predefined_functions', 'none')} "
+                f"| prompt_injection_detection={'on' if enable_prompt_injection_detection else 'off'} "
                 f"| strict_safety={'on' if args.strict_safety else 'off'} | target={endpoint_desc} "
                 f"({'local/sandboxed' if sandboxed else 'NON-LOOPBACK'})"
             )
@@ -738,6 +890,14 @@ def run_agent(args: argparse.Namespace) -> int:
                     "total_thought_tokens": 0,
                     "total_tool_use_tokens": 0,
                 }
+                s1_usage_totals: Dict[str, int] = {
+                    "s1_calls": 0,
+                    "s1_input_tokens": 0,
+                    "s1_output_tokens": 0,
+                    "s1_total_tokens": 0,
+                    "s1_text_input_tokens": 0,
+                    "s1_image_input_tokens": 0,
+                }
 
                 def _record_turn_usage(u: Optional[Dict[str, Any]]) -> None:
                     task_usage_totals["api_calls"] += 1
@@ -758,17 +918,26 @@ def run_agent(args: argparse.Namespace) -> int:
 
                 def _format_usage_summary(wall_s: float) -> str:
                     t = task_usage_totals
+                    s = s1_usage_totals
+                    s1_suffix = (
+                        f" | s1=calls:{s['s1_calls']} in:{s['s1_input_tokens']} "
+                        f"(text:{s['s1_text_input_tokens']}, img:{s['s1_image_input_tokens']}) "
+                        f"out:{s['s1_output_tokens']}"
+                        if s["s1_calls"] > 0
+                        else ""
+                    )
                     return (
                         f"[TOKENS] api_calls={t['api_calls']} usage_reports={t['usage_reports']} total={t['total_tokens']} "
                         f"(in={t['total_input_tokens']}, cached={t['total_cached_tokens']}, "
                         f"out={t['total_output_tokens']}, thought={t['total_thought_tokens']}, "
-                        f"tool={t['total_tool_use_tokens']}) | wall={wall_s:.2f}s"
+                        f"tool={t['total_tool_use_tokens']}){s1_suffix} | wall={wall_s:.2f}s"
                     )
 
                 consecutive_no_change_turns = 0
                 previous_s1_breaker: Optional[str] = None
                 init_thinking_lv = select_thinking_level(None)
                 init_png, _ = executor.capture_png(settle_delay=0.2, max_wait=1.0)
+                prev_turn_png: Optional[bytes] = init_png
                 if log_dir:
                     init_name = "turn_00_initial.png" if task_index == 1 else f"task_{task_index:02d}_initial.png"
                     with open(os.path.join(log_dir, init_name), "wb") as f:
@@ -886,6 +1055,11 @@ def run_agent(args: argparse.Namespace) -> int:
                     results: List[Tuple[str, str, Dict[str, Any], bool]] = []
                     s1_evidence_map: Dict[int, List[Tuple[str, bytes]]] = {}
                     s1_breaker_reason: Optional[str] = None
+                    first_gui_pre_status: Optional[Dict[str, Any]] = None
+                    s1_result_idx: Optional[int] = None
+                    s1_tool_name: Optional[str] = None
+                    s1_elapsed_ms: Optional[int] = None
+                    s1_steps_executed: int = 0
                     turn_log_actions: List[Dict[str, Any]] = []
                     collab_notes: List[str] = []
                     collaborator_intervened = False
@@ -1023,6 +1197,8 @@ def run_agent(args: argparse.Namespace) -> int:
                             fname not in READ_ONLY_FUNCTIONS and not is_remote_file_mutating and not is_s1_tool
                         )
                         pre_status: Dict[str, Any] = executor.get_status() if is_gui_modifying else {}
+                        if is_gui_modifying and first_gui_pre_status is None:
+                            first_gui_pre_status = pre_status
 
                         try:
                             exec_res = executor.execute(fname, fc_args, collaborate_mode=collaborate_mode)
@@ -1068,6 +1244,21 @@ def run_agent(args: argparse.Namespace) -> int:
                         s1_evidence = action_result.pop("_visual_evidence_images", None)
                         if isinstance(s1_evidence, list) and s1_evidence:
                             s1_evidence_map[len(results)] = s1_evidence[:2]
+                        if is_s1_tool:
+                            s1_result_idx = len(results)
+                            s1_tool_name = fname
+                            if isinstance(action_result.get("metrics"), dict):
+                                s1_m = action_result["metrics"]
+                                for k in s1_usage_totals:
+                                    val = s1_m.get(k)
+                                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                                        s1_usage_totals[k] += int(val)
+                                raw_elapsed = s1_m.get("elapsed_ms")
+                                if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool):
+                                    s1_elapsed_ms = int(raw_elapsed)
+                                raw_steps = s1_m.get("steps_executed")
+                                if isinstance(raw_steps, (int, float)) and not isinstance(raw_steps, bool):
+                                    s1_steps_executed = int(raw_steps)
                         if "error" in action_result:
                             batch_had_error = True
                             item_needs_screenshot = not bool(s1_evidence)
@@ -1166,25 +1357,114 @@ def run_agent(args: argparse.Namespace) -> int:
                             }
                             print(f"  [PEER] Notifying computer_use of {unread} unread assistant message(s).")
 
+                    has_s1_final_fullscreen = (
+                        s1_result_idx is not None
+                        and s1_result_idx in s1_evidence_map
+                        and any(lbl == "final_fullscreen" for lbl, _ in s1_evidence_map[s1_result_idx])
+                    )
+                    refresh_s1_fullscreen = (
+                        has_s1_final_fullscreen
+                        and any_modifying_action
+                        and (s1_elapsed_ms is None or s1_elapsed_ms < 450)
+                    )
+                    s1_mutated = bool(
+                        s1_tool_name in ("loop_until", "batch_apply", "reconcile_ui_state")
+                        and s1_steps_executed > 0
+                    )
                     need_capture = (
-                        any(ns for _, _, _, ns in results)
-                        or batch_had_error
+                        (any(ns for _, _, _, ns in results) and not has_s1_final_fullscreen)
+                        or refresh_s1_fullscreen
                         or batch_had_resize
                         or collaborator_intervened
+                        or (batch_had_error and not has_s1_final_fullscreen)
                     )
+                    post_png: Optional[bytes] = None
+                    was_refreshed = False
+                    pre_refresh_status: Any = None
                     if need_capture:
-                        post_png, post_hdr = executor.capture_png(settle_delay=0.45, max_wait=1.2)
-                        post_b64: Optional[str] = base64.b64encode(post_png).decode("ascii")
+                        settle_s = (
+                            max(0.0, (450 - s1_elapsed_ms) / 1000.0)
+                            if (
+                                refresh_s1_fullscreen
+                                and s1_elapsed_ms is not None
+                                and not batch_had_resize
+                                and not collaborator_intervened
+                            )
+                            else 0.45
+                        )
+                        post_png, post_hdr = executor.capture_png(
+                            settle_delay=settle_s,
+                            max_wait=1.2,
+                            refresh=(any_modifying_action or s1_mutated or collaborator_intervened or batch_had_resize),
+                        )
+                        was_refreshed = bool(post_hdr.pop("_refreshed", False))
+                        pre_refresh_status = post_hdr.pop("_pre_refresh_status", None)
                         if log_dir:
                             with open(os.path.join(log_dir, f"turn_{global_turn:02d}.png"), "wb") as f:
                                 f.write(post_png)
                             with open(os.path.join(log_dir, "final.png"), "wb") as f:
                                 f.write(post_png)
+                        if has_s1_final_fullscreen and s1_result_idx is not None:
+                            # Swap fresh settled screenshot into the S1 final_fullscreen slot so only one full-screen image is sent.
+                            s1_evidence_map[s1_result_idx] = [
+                                (lbl, post_png if lbl == "final_fullscreen" else ev_bytes)
+                                for lbl, ev_bytes in s1_evidence_map[s1_result_idx]
+                            ]
+                            post_b64: Optional[str] = None
+                        else:
+                            post_b64 = base64.b64encode(post_png).decode("ascii")
                     else:
                         post_hdr = executor.get_status()
                         post_b64 = None
+                        if (
+                            has_s1_final_fullscreen
+                            and s1_result_idx is not None
+                            and (any_modifying_action or s1_mutated)
+                            and executor.refresh_framebuffer(timeout=0.6)
+                        ):
+                            pre_refresh_status = post_hdr
+                            post_png, post_hdr = executor.capture_png(
+                                settle_delay=0.0,
+                                max_wait=0.0,
+                                refresh=False,
+                            )
+                            was_refreshed = True
+                            s1_evidence_map[s1_result_idx] = [
+                                (lbl, post_png if lbl == "final_fullscreen" else ev_bytes)
+                                for lbl, ev_bytes in s1_evidence_map[s1_result_idx]
+                            ]
 
-                    if any_file_mutating_success:
+                    if any_modifying_action and first_gui_pre_status is not None and not any_frame_changed:
+                        pre_seq = int(first_gui_pre_status.get("frame_seq", 0))
+                        pre_dmg = int(first_gui_pre_status.get("damage_count", 0))
+                        pre_rsz = int(first_gui_pre_status.get("resize_count", 0))
+                        pre_w = int(first_gui_pre_status.get("width", executor.width) or executor.width)
+                        pre_h = int(first_gui_pre_status.get("height", executor.height) or executor.height)
+                        cmp_hdr = (
+                            pre_refresh_status
+                            if (was_refreshed and isinstance(pre_refresh_status, dict))
+                            else post_hdr
+                        )
+                        cmp_seq = int(cmp_hdr.get("frame_seq", pre_seq))
+                        cmp_dmg = int(cmp_hdr.get("damage_count", pre_dmg))
+                        post_rsz = int(post_hdr.get("resize_count", pre_rsz))
+                        post_w = int(post_hdr.get("width", pre_w) or pre_w)
+                        post_h = int(post_hdr.get("height", pre_h) or pre_h)
+                        settled_resized = (post_rsz > pre_rsz) or (post_w != pre_w) or (post_h != pre_h)
+                        if settled_resized:
+                            batch_had_resize = True
+                        refreshed_pixels_changed = bool(
+                            was_refreshed
+                            and post_png is not None
+                            and prev_turn_png is not None
+                            and post_png != prev_turn_png
+                        )
+                        if (cmp_seq > pre_seq) or (cmp_dmg > pre_dmg) or settled_resized or refreshed_pixels_changed:
+                            any_frame_changed = True
+
+                    if any_file_mutating_success or (
+                        s1_result_idx is not None and not s1_breaker_reason and not batch_had_error
+                    ):
                         consecutive_no_change_turns = 0
                     elif any_modifying_action:
                         if any_frame_changed:
@@ -1258,9 +1538,15 @@ def run_agent(args: argparse.Namespace) -> int:
                     function_responses = []
                     for i, (fname, call_id, res, _) in enumerate(results):
                         if fname in SYSTEM_ONE_FUNCTION_NAMES:
-                            result_text = json.dumps(system_one_model_result(res), separators=(",", ":"))
+                            result_text = json.dumps(
+                                system_one_model_result(res), ensure_ascii=False, separators=(",", ":")
+                            )
                         else:
-                            result_text = json.dumps(res)
+                            result_text = json.dumps(
+                                action_model_result(fname, res, turn_frame_changed=any_frame_changed),
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
                         res_blocks: List[Dict[str, Any]] = [{"type": "text", "text": result_text}]
                         if i in s1_evidence_map:
                             for ev_idx, (ev_label, ev_png) in enumerate(s1_evidence_map[i][:2]):
@@ -1269,6 +1555,9 @@ def run_agent(args: argparse.Namespace) -> int:
                                     with open(ev_path, "wb") as f:
                                         f.write(ev_png)
                                     if ev_label == "final_fullscreen" and post_b64 is None:
+                                        if not need_capture:
+                                            with open(os.path.join(log_dir, f"turn_{global_turn:02d}.png"), "wb") as f:
+                                                f.write(ev_png)
                                         with open(os.path.join(log_dir, "final.png"), "wb") as f:
                                             f.write(ev_png)
                                 res_blocks.append(
@@ -1288,6 +1577,14 @@ def run_agent(args: argparse.Namespace) -> int:
                                 "result": res_blocks,
                             }
                         )
+
+                    if post_png is not None:
+                        prev_turn_png = post_png
+                    elif has_s1_final_fullscreen and s1_result_idx is not None:
+                        for ev_label, ev_png in s1_evidence_map.get(s1_result_idx, []):
+                            if ev_label == "final_fullscreen":
+                                prev_turn_png = ev_png
+                                break
 
                     executor.set_overlay("thinking", "thinking", "Analyzing screen and planning next action...")
                     try:
@@ -1476,6 +1773,11 @@ def main() -> int:
         help="Do not pass disabled_safety_policies=['data_modification']",
     )
     parser.add_argument(
+        "--no-prompt-injection-detection",
+        action="store_true",
+        help="Disable Gemini Computer Use prompt injection detection (enabled by default; for trusted local fixtures)",
+    )
+    parser.add_argument(
         "--windowed",
         action="store_true",
         help="Launch vncviewer with a visible GUI window and -AgentOverlay",
@@ -1553,24 +1855,42 @@ def main() -> int:
         help="Path to TypeSafe System One API key file (default: <repo>/typesafe.key)",
     )
     parser.add_argument(
+        "--system-one-provider",
+        choices=SYSTEM_ONE_PROVIDERS,
+        default="auto",
+        help="System One backend provider: auto (infer from --system-one-model/--system-one-url, default typesafe), typesafe, or gemini",
+    )
+    parser.add_argument(
         "--system-one-model",
-        default=DEFAULT_SYSTEM_ONE_MODEL,
-        help=f"TypeSafe System One model ID (default: {DEFAULT_SYSTEM_ONE_MODEL})",
+        default=None,
+        help=(
+            f"System One model ID (default: {DEFAULT_SYSTEM_ONE_MODEL} for typesafe, "
+            f"{DEFAULT_GEMINI_DECISION_MODEL} for gemini)"
+        ),
     )
     parser.add_argument(
         "--system-one-url",
-        default=TYPESAFE_SYSTEM_ONE_URL,
-        help=f"TypeSafe System One endpoint URL (default: {TYPESAFE_SYSTEM_ONE_URL})",
+        default=None,
+        help=(
+            f"System One endpoint URL (default: {TYPESAFE_SYSTEM_ONE_URL} for typesafe, "
+            f"{GEMINI_DECISIONS_URL} for gemini)"
+        ),
+    )
+    parser.add_argument(
+        "--system-one-image-resolution",
+        choices=SYSTEM_ONE_IMAGE_RESOLUTIONS,
+        default="default",
+        help="Optional Gemini Decisions image media resolution (default: model default)",
     )
     parser.add_argument(
         "--system-one",
         action="store_true",
-        help="Require TypeSafe System One host tools (wait_until, loop_until, batch_apply, reconcile_ui_state)",
+        help="Require System One host tools (wait_until, loop_until, batch_apply, reconcile_ui_state)",
     )
     parser.add_argument(
         "--no-system-one",
         action="store_true",
-        help="Disable TypeSafe System One host tools even if typesafe.key is present",
+        help="Disable System One host tools even if a provider key is present",
     )
     args = parser.parse_args()
     if args.prompt is None:
@@ -1590,4 +1910,9 @@ def main() -> int:
         parser.error("--ftp and --no-ftp cannot be used together")
     if args.system_one and args.no_system_one:
         parser.error("--system-one and --no-system-one cannot be used together")
+    resolved_s1_provider, _, _ = resolve_system_one_config(
+        args.system_one_provider, args.system_one_model, args.system_one_url
+    )
+    if args.system_one_image_resolution != "default" and resolved_s1_provider != "gemini":
+        parser.error("--system-one-image-resolution is only supported with the Gemini Decisions provider")
     return run_agent(args)

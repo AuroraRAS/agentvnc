@@ -1,4 +1,4 @@
-"""TypeSafe System One REST client, frame metrics (pixel diff & SSIM), and image/BBox helpers."""
+"""System One REST client (TypeSafe System One & Gemini Decisions), frame metrics, and image/BBox helpers."""
 
 from dataclasses import dataclass
 import base64
@@ -6,7 +6,9 @@ import io
 import json
 import math
 import os
+import re
 import shutil
+import ssl
 import struct
 import subprocess
 import time
@@ -17,7 +19,15 @@ import uuid
 import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .constants import REPO_ROOT
+from .constants import (
+    DEFAULT_GEMINI_DECISION_MODEL,
+    DEFAULT_SYSTEM_ONE_MODEL,
+    GEMINI_DECISIONS_URL,
+    REPO_ROOT,
+    SYSTEM_ONE_IMAGE_RESOLUTIONS,
+    SYSTEM_ONE_PROVIDERS,
+    TYPESAFE_SYSTEM_ONE_URL,
+)
 
 try:
     import numpy as np  # type: ignore
@@ -37,9 +47,24 @@ except ImportError:  # pragma: no cover
 
 
 TYPESAFE_API_BASE = "https://api.typesafe.ai"
-TYPESAFE_SYSTEM_ONE_URL = "https://api.typesafe.ai/v1/systemone"
-DEFAULT_SYSTEM_ONE_MODEL = "jev-latest"
 TYPESAFE_IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
+
+GEMINI_DECISION_MODEL_PREFIX = "gemini-decision"
+GEMINI_DECISION_QUESTION_TYPES = frozenset({"noul", "choice", "score"})
+GEMINI_DECISION_MAX_QUESTIONS = 1000
+_GEMINI_QUESTION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_GEMINI_IMAGE_MIME_BY_FMT: Dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "heic": "image/heic",
+    "heif": "image/heif",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "tif": "image/tiff",
+    "tiff": "image/tiff",
+}
 
 TYPESAFE_MIN_IMAGE_DIM = 280
 TYPESAFE_MAX_IMAGE_DIM = 1568
@@ -95,12 +120,55 @@ def try_load_typesafe_api_key(key_file: Optional[str] = None) -> Optional[str]:
         return None
 
 
-class SystemOneApiError(RuntimeError):
-    """Structured error from the TypeSafe System One REST API."""
+def resolve_system_one_config(
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Resolve ``(provider, model, base_url)`` across TypeSafe System One and Gemini Decisions."""
+    raw_provider = str(provider or "auto").strip().lower()
+    if raw_provider not in SYSTEM_ONE_PROVIDERS:
+        raise ValueError(
+            f"Unsupported System One provider {provider!r}; expected one of {list(SYSTEM_ONE_PROVIDERS)}"
+        )
 
-    def __init__(self, status_code: Optional[int], raw_body: str) -> None:
+    raw_model = str(model).strip() if model is not None and str(model).strip() else None
+    raw_url = str(base_url).strip() if base_url is not None and str(base_url).strip() else None
+
+    if raw_provider == "auto":
+        inferred_gemini = False
+        if raw_model and raw_model.lower().startswith(GEMINI_DECISION_MODEL_PREFIX):
+            inferred_gemini = True
+        elif raw_url:
+            parsed_url = urllib.parse.urlsplit(raw_url)
+            host = (parsed_url.hostname or "").lower()
+            path = parsed_url.path.rstrip("/")
+            if host == "generativelanguage.googleapis.com" or path.endswith("/decisions"):
+                inferred_gemini = True
+        resolved_provider = "gemini" if inferred_gemini else "typesafe"
+    else:
+        resolved_provider = raw_provider
+
+    if resolved_provider == "gemini":
+        return (
+            "gemini",
+            raw_model or DEFAULT_GEMINI_DECISION_MODEL,
+            raw_url or GEMINI_DECISIONS_URL,
+        )
+    return (
+        "typesafe",
+        raw_model or DEFAULT_SYSTEM_ONE_MODEL,
+        raw_url or TYPESAFE_SYSTEM_ONE_URL,
+    )
+
+
+class SystemOneApiError(RuntimeError):
+    """Structured error from the System One REST API (TypeSafe or Gemini Decisions)."""
+
+    def __init__(self, status_code: Optional[int], raw_body: str, provider: str = "typesafe") -> None:
         self.status_code = status_code
         self.raw_body = raw_body or ""
+        self.provider = provider
         self.error_type = ""
         self.error_message = self.raw_body.strip()
 
@@ -110,35 +178,48 @@ class SystemOneApiError(RuntimeError):
             parsed = None
 
         if isinstance(parsed, dict):
-            detail = parsed.get("detail")
-            if isinstance(detail, dict):
-                msg = detail.get("message")
-                etype = detail.get("error_type") or detail.get("code")
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                msg = err_obj.get("message")
+                etype = err_obj.get("status")
+                if not (isinstance(etype, str) and etype.strip()):
+                    code = err_obj.get("code")
+                    etype = str(code) if isinstance(code, (str, int)) else ""
                 if isinstance(msg, str) and msg.strip():
                     self.error_message = msg.strip()
                 if isinstance(etype, str) and etype.strip():
                     self.error_type = etype.strip()
-            elif isinstance(detail, list) and detail:
-                parts: List[str] = []
-                for item in detail:
-                    if isinstance(item, dict):
-                        loc = ".".join(str(x) for x in item.get("loc", []) if x is not None)
-                        msg = str(item.get("msg", "")).strip()
-                        parts.append(f"{loc}: {msg}" if loc and msg else (msg or json.dumps(item)))
-                    else:
-                        parts.append(str(item))
-                if parts:
-                    self.error_message = "; ".join(parts)
-                    self.error_type = "validation_error"
-            elif isinstance(detail, str) and detail.strip():
-                self.error_message = detail.strip()
-            elif isinstance(parsed.get("message"), str) and parsed["message"].strip():
-                self.error_message = parsed["message"].strip()
+            else:
+                detail = parsed.get("detail")
+                if isinstance(detail, dict):
+                    msg = detail.get("message")
+                    etype = detail.get("error_type") or detail.get("code")
+                    if isinstance(msg, str) and msg.strip():
+                        self.error_message = msg.strip()
+                    if isinstance(etype, str) and etype.strip():
+                        self.error_type = etype.strip()
+                elif isinstance(detail, list) and detail:
+                    parts: List[str] = []
+                    for item in detail:
+                        if isinstance(item, dict):
+                            loc = ".".join(str(x) for x in item.get("loc", []) if x is not None)
+                            msg = str(item.get("msg", "")).strip()
+                            parts.append(f"{loc}: {msg}" if loc and msg else (msg or json.dumps(item)))
+                        else:
+                            parts.append(str(item))
+                    if parts:
+                        self.error_message = "; ".join(parts)
+                        self.error_type = "validation_error"
+                elif isinstance(detail, str) and detail.strip():
+                    self.error_message = detail.strip()
+                elif isinstance(parsed.get("message"), str) and parsed["message"].strip():
+                    self.error_message = parsed["message"].strip()
 
+        label = "Gemini Decisions API" if provider == "gemini" else "TypeSafe System One"
         if status_code is not None:
-            summary = f"TypeSafe System One HTTP {status_code}: {self.error_message or self.error_type or 'Unknown error'}"
+            summary = f"{label} HTTP {status_code}: {self.error_message or self.error_type or 'Unknown error'}"
         else:
-            summary = f"TypeSafe System One error: {self.error_message or 'Unknown error'}"
+            summary = f"{label} error: {self.error_message or 'Unknown error'}"
         super().__init__(summary)
 
     @property
@@ -714,36 +795,66 @@ def extract_roi_text_ocr(
 
 
 class SystemOneClient:
-    """Thin stdlib REST client for TypeSafe's ``/v1/systemone`` endpoint."""
+    """Thin stdlib REST client for TypeSafe ``/v1/systemone`` and Gemini ``/v1beta/decisions``."""
 
     def __init__(
         self,
         api_key: str,
-        model: str = DEFAULT_SYSTEM_ONE_MODEL,
-        base_url: str = TYPESAFE_SYSTEM_ONE_URL,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
         timeout: float = 30.0,
         use_multipart: bool = True,
+        provider: str = "auto",
+        tls_context: Optional[ssl.SSLContext] = None,
+        image_resolution: Optional[str] = None,
     ) -> None:
+        self.provider, self.model, self.base_url = resolve_system_one_config(provider, model, base_url)
         if not api_key or not str(api_key).strip():
-            raise ValueError("TypeSafe System One API key must not be empty")
+            label = "Gemini Decisions API" if self.provider == "gemini" else "TypeSafe System One"
+            raise ValueError(f"{label} key must not be empty")
+        raw_res = "" if image_resolution is None else str(image_resolution).strip().lower()
+        if not raw_res or raw_res == "default":
+            self.image_resolution: Optional[str] = None
+        elif raw_res in SYSTEM_ONE_IMAGE_RESOLUTIONS:
+            self.image_resolution = raw_res
+        else:
+            raise ValueError(
+                f"Unsupported image_resolution {image_resolution!r}; "
+                f"expected one of {list(SYSTEM_ONE_IMAGE_RESOLUTIONS)}"
+            )
+        if self.provider == "typesafe" and self.image_resolution is not None:
+            raise ValueError("image_resolution is only supported for the 'gemini' System One provider")
+
         self.api_key = str(api_key).strip()
-        self.model = str(model or DEFAULT_SYSTEM_ONE_MODEL).strip()
-        self.base_url = str(base_url or TYPESAFE_SYSTEM_ONE_URL).strip()
         self.timeout = float(timeout)
         self.use_multipart = bool(use_multipart)
+        self.tls_context = tls_context
+
+    @property
+    def supports_box(self) -> bool:
+        return self.provider != "gemini"
 
     def _models_url(self) -> str:
         parsed = urllib.parse.urlsplit(self.base_url)
+        if self.provider == "gemini":
+            path = parsed.path.rstrip("/")
+            models_path = f"{path[:-len('/decisions')]}/models" if path.endswith("/decisions") else "/v1beta/models"
+            return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, models_path, "", ""))
         return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/v1/models", "", ""))
 
     def list_models(self) -> Dict[str, Any]:
+        headers = (
+            {"x-goog-api-key": self.api_key}
+            if self.provider == "gemini"
+            else {"Authorization": f"Bearer {self.api_key}"}
+        )
         req = urllib.request.Request(
             self._models_url(),
-            headers={"Authorization": f"Bearer {self.api_key}"},
+            headers=headers,
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self.tls_context) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             try:
@@ -751,9 +862,9 @@ class SystemOneClient:
                 code = e.code
             finally:
                 e.close()
-            raise SystemOneApiError(code, body) from None
+            raise SystemOneApiError(code, body, provider=self.provider) from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise SystemOneApiError(None, f"Network error: {e}") from None
+            raise SystemOneApiError(None, f"Network error: {e}", provider=self.provider) from None
 
     @staticmethod
     def _needs_images_header(
@@ -830,6 +941,227 @@ class SystemOneClient:
             payload["assets"] = assets_map
         return json.dumps(payload, separators=(",", ":")).encode("utf-8"), "application/json"
 
+    def _make_gemini_image_block(self, raw_bytes: bytes, fmt: str) -> Dict[str, Any]:
+        raw_fmt = str(fmt or "png").strip().lower()
+        if raw_fmt in _GEMINI_IMAGE_MIME_BY_FMT.values():
+            mime = raw_fmt
+        elif raw_fmt in _GEMINI_IMAGE_MIME_BY_FMT:
+            mime = _GEMINI_IMAGE_MIME_BY_FMT[raw_fmt]
+        else:
+            raise ValueError(f"Unsupported image format for Gemini Decisions API: {fmt!r}")
+        block: Dict[str, Any] = {
+            "type": "image",
+            "data": base64.b64encode(raw_bytes).decode("ascii"),
+            "mime_type": mime,
+        }
+        if self.image_resolution is not None:
+            block["resolution"] = self.image_resolution
+        return block
+
+    def _encode_gemini_input(
+        self,
+        state: Any,
+        image_assets: Optional[Dict[str, Tuple[bytes, str]]],
+    ) -> List[Dict[str, Any]]:
+        assets = image_assets or {}
+        paths_by_ref: Dict[str, List[str]] = {}
+
+        def _extract(node: Any, path: str) -> Tuple[Any, bool]:
+            if isinstance(node, str):
+                if node in assets:
+                    label = path if path else node
+                    labels = paths_by_ref.setdefault(node, [])
+                    if label not in labels:
+                        labels.append(label)
+                    return None, True
+                return node, False
+            if isinstance(node, dict):
+                if not node:
+                    return {}, False
+                out_dict: Dict[Any, Any] = {}
+                for k, v in node.items():
+                    child_path = f"{path}.{k}" if path else str(k)
+                    new_v, pruned = _extract(v, child_path)
+                    if not pruned:
+                        out_dict[k] = new_v
+                if not out_dict:
+                    return None, True
+                return out_dict, False
+            if isinstance(node, list):
+                if not node:
+                    return [], False
+                out_list: List[Any] = []
+                for idx, v in enumerate(node):
+                    child_path = f"{path}.{idx}" if path else str(idx)
+                    new_v, pruned = _extract(v, child_path)
+                    if not pruned:
+                        out_list.append(new_v)
+                if not out_list:
+                    return None, True
+                return out_list, False
+            return node, False
+
+        remaining, was_pruned = _extract(state, "")
+        blocks: List[Dict[str, Any]] = []
+        if not was_pruned and remaining is not None:
+            if isinstance(remaining, str):
+                if remaining.strip():
+                    blocks.append({"type": "text", "text": remaining})
+            elif isinstance(remaining, (dict, list)):
+                if remaining:
+                    blocks.append(
+                        {"type": "text", "text": json.dumps(remaining, ensure_ascii=False, separators=(",", ":"))}
+                    )
+            else:
+                blocks.append({"type": "text", "text": json.dumps(remaining, ensure_ascii=False, separators=(",", ":"))})
+
+        for ref in assets:
+            if ref not in paths_by_ref:
+                paths_by_ref[ref] = [ref]
+
+        for ref, labels in paths_by_ref.items():
+            prefix = "\n" if blocks else ""
+            label_str = ", ".join(f"`{lbl}`" for lbl in labels)
+            blocks.append({"type": "text", "text": f"{prefix}Image {label_str}:\n"})
+            raw_bytes, fmt = assets[ref]
+            blocks.append(self._make_gemini_image_block(raw_bytes, fmt))
+
+        if not blocks:
+            raise ValueError("Gemini Decisions API requires non-empty input")
+        return blocks
+
+    @staticmethod
+    def _encode_gemini_questions(
+        questions: Dict[str, Dict[str, Any]],
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+        if len(questions) > GEMINI_DECISION_MAX_QUESTIONS:
+            raise ValueError(
+                f"Gemini Decisions API supports at most {GEMINI_DECISION_MAX_QUESTIONS} questions per request "
+                f"(got {len(questions)})"
+            )
+
+        used_keys = {k for k in questions if isinstance(k, str) and _GEMINI_QUESTION_KEY_RE.fullmatch(k)}
+        wire_questions: Dict[str, Dict[str, Any]] = {}
+        key_map: Dict[str, str] = {}
+
+        for idx, (orig_key, raw_q) in enumerate(questions.items()):
+            if not isinstance(raw_q, dict):
+                raise ValueError(f"Question {orig_key!r} must be an object, got {type(raw_q).__name__}")
+            qtype = str(raw_q.get("type", "")).strip().lower()
+            if qtype not in GEMINI_DECISION_QUESTION_TYPES:
+                raise ValueError(
+                    f"Question {orig_key!r} type {qtype!r} is not supported by Gemini Decisions API "
+                    f"(supported: noul, choice, score)"
+                )
+
+            raw_instr = raw_q.get("instructions")
+            instr_val: Any
+            if isinstance(raw_instr, str):
+                if not raw_instr.strip():
+                    raise ValueError(f"Question {orig_key!r} instructions must not be empty")
+                instr_val = raw_instr
+            elif isinstance(raw_instr, dict):
+                if (
+                    raw_instr.get("type") != "text"
+                    or not isinstance(raw_instr.get("text"), str)
+                    or not raw_instr["text"].strip()
+                ):
+                    raise ValueError(f"Question {orig_key!r} TextContent instructions must contain non-empty text")
+                instr_val = dict(raw_instr)
+            elif isinstance(raw_instr, list):
+                if not raw_instr:
+                    raise ValueError(f"Question {orig_key!r} instructions list must not be empty")
+                norm_blocks: List[Dict[str, Any]] = []
+                combined_parts: List[str] = []
+                for b in raw_instr:
+                    if not isinstance(b, dict) or b.get("type") != "text" or not isinstance(b.get("text"), str):
+                        raise ValueError(
+                            f"Question {orig_key!r} instructions list must contain TextContent objects only"
+                        )
+                    norm_blocks.append(dict(b))
+                    combined_parts.append(b["text"])
+                if not "".join(combined_parts).strip():
+                    raise ValueError(f"Question {orig_key!r} instructions must not be empty")
+                instr_val = norm_blocks
+            else:
+                raise ValueError(f"Question {orig_key!r} instructions must be string, TextContent, or TextContent[]")
+
+            q_out: Dict[str, Any] = {"type": qtype, "instructions": instr_val}
+            if qtype == "noul":
+                raw_crit = raw_q.get("criteria")
+                if raw_crit is not None:
+                    if not isinstance(raw_crit, dict):
+                        raise ValueError(f"noul question {orig_key!r} criteria must be an object")
+                    unknown = set(raw_crit.keys()) - {"true_description", "false_description"}
+                    if unknown:
+                        raise ValueError(
+                            f"noul question {orig_key!r} has unsupported criteria keys: {sorted(unknown)}"
+                        )
+                    crit_out = {k: str(v) for k, v in raw_crit.items() if v is not None}
+                    if crit_out:
+                        q_out["criteria"] = crit_out
+            elif qtype == "choice":
+                raw_crit = raw_q.get("criteria")
+                if not isinstance(raw_crit, dict):
+                    raise ValueError(f"choice question {orig_key!r} requires a criteria object")
+                if not (2 <= len(raw_crit) <= 255):
+                    raise ValueError(
+                        f"choice question {orig_key!r} requires 2 to 255 options (got {len(raw_crit)})"
+                    )
+                crit_out = {}
+                for opt_k, opt_v in raw_crit.items():
+                    ok = str(opt_k)
+                    if not (1 <= len(ok) <= 128) or len(ok.encode("utf-8")) > 512:
+                        raise ValueError(f"choice question {orig_key!r} option key {ok!r} exceeds length limits")
+                    if ok != ok.strip():
+                        raise ValueError(
+                            f"choice question {orig_key!r} option key {ok!r} must not have leading or trailing spaces"
+                        )
+                    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or (ch.isspace() and ch != " ") for ch in ok):
+                        raise ValueError(
+                            f"choice question {orig_key!r} option key {ok!r} contains disallowed whitespace or control chars"
+                        )
+                    if ok in crit_out:
+                        raise ValueError(f"choice question {orig_key!r} has duplicate option key {ok!r}")
+                    if opt_v is None:
+                        val_s = ""
+                    elif isinstance(opt_v, str):
+                        val_s = opt_v
+                    else:
+                        val_s = json.dumps(opt_v, ensure_ascii=False, separators=(",", ":"))
+                    crit_out[ok] = val_s
+                q_out["criteria"] = crit_out
+            elif qtype == "score":
+                raw_crit = raw_q.get("criteria")
+                if not isinstance(raw_crit, (list, tuple)):
+                    raise ValueError(f"score question {orig_key!r} requires a criteria list of level strings")
+                if not (2 <= len(raw_crit) <= 255):
+                    raise ValueError(
+                        f"score question {orig_key!r} requires 2 to 255 levels (got {len(raw_crit)})"
+                    )
+                levels: List[str] = []
+                for lv in raw_crit:
+                    if lv is None:
+                        raise ValueError(f"score question {orig_key!r} levels must be non-empty strings")
+                    lv_s = lv if isinstance(lv, str) else str(lv)
+                    if not lv_s.strip():
+                        raise ValueError(f"score question {orig_key!r} levels must be non-empty strings")
+                    levels.append(lv_s)
+                q_out["criteria"] = levels
+
+            if isinstance(orig_key, str) and _GEMINI_QUESTION_KEY_RE.fullmatch(orig_key):
+                wire_key = orig_key
+            else:
+                n = idx
+                while f"q_{n}" in used_keys:
+                    n += 1
+                wire_key = f"q_{n}"
+                used_keys.add(wire_key)
+            wire_questions[wire_key] = q_out
+            key_map[wire_key] = orig_key
+
+        return wire_questions, key_map
+
     def query(
         self,
         state: Any,
@@ -838,28 +1170,43 @@ class SystemOneClient:
         model: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Evaluate ``questions`` in parallel against ``state`` via ``POST /v1/systemone``."""
+        """Evaluate ``questions`` in parallel against ``state`` via System One or Gemini Decisions."""
         if not questions:
             raise ValueError("System One query requires at least one question")
         deadline = time.monotonic() + timeout if timeout is not None else None
+        key_map: Dict[str, str] = {}
 
-        req_payload: Dict[str, Any] = {
-            "model": str(model or self.model),
-            "state": state,
-            "questions": questions,
-        }
-        use_images_hdr = self._needs_images_header(questions, image_assets)
-        if image_assets and self.use_multipart:
-            body, content_type = self._encode_multipart(req_payload, image_assets)
+        if self.provider == "gemini":
+            input_blocks = self._encode_gemini_input(state, image_assets)
+            wire_questions, key_map = self._encode_gemini_questions(questions)
+            req_payload: Dict[str, Any] = {
+                "model": str(model or self.model),
+                "input": input_blocks,
+                "questions": wire_questions,
+            }
+            body = json.dumps(req_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            headers: Dict[str, str] = {
+                "x-goog-api-key": self.api_key,
+                "Content-Type": "application/json",
+            }
         else:
-            body, content_type = self._encode_json(req_payload, image_assets)
+            req_payload = {
+                "model": str(model or self.model),
+                "state": state,
+                "questions": questions,
+            }
+            use_images_hdr = self._needs_images_header(questions, image_assets)
+            if image_assets and self.use_multipart:
+                body, content_type = self._encode_multipart(req_payload, image_assets)
+            else:
+                body, content_type = self._encode_json(req_payload, image_assets)
 
-        headers: Dict[str, str] = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": content_type,
-        }
-        if use_images_hdr:
-            headers[TYPESAFE_IMAGES_HEADER] = "true"
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": content_type,
+            }
+            if use_images_hdr:
+                headers[TYPESAFE_IMAGES_HEADER] = "true"
 
         for attempt in range(3):
             req = urllib.request.Request(
@@ -872,14 +1219,22 @@ class SystemOneClient:
             if remaining <= 0:
                 raise TimeoutError("System One query exceeded the caller's deadline")
             try:
-                with urllib.request.urlopen(req, timeout=min(self.timeout, remaining)) as resp:
+                with urllib.request.urlopen(req, timeout=min(self.timeout, remaining), context=self.tls_context) as resp:
                     raw_resp = resp.read().decode("utf-8")
                 try:
                     parsed = json.loads(raw_resp)
                 except json.JSONDecodeError as e:
-                    raise SystemOneApiError(None, f"Invalid JSON response from System One API: {e}") from None
+                    raise SystemOneApiError(
+                        None, f"Invalid JSON response from System One API: {e}", provider=self.provider
+                    ) from None
                 if not isinstance(parsed, dict) or not isinstance(parsed.get("answers"), dict):
-                    raise SystemOneApiError(None, f"Unexpected System One response structure: {raw_resp[:300]}")
+                    raise SystemOneApiError(
+                        None, f"Unexpected System One response structure: {raw_resp[:300]}", provider=self.provider
+                    )
+                if self.provider == "gemini" and any(wk != ok for wk, ok in key_map.items()):
+                    remapped = dict(parsed)
+                    remapped["answers"] = {key_map.get(k, k): v for k, v in parsed["answers"].items()}
+                    return remapped
                 return parsed
             except urllib.error.HTTPError as e:
                 try:
@@ -887,17 +1242,17 @@ class SystemOneClient:
                     code = e.code
                 finally:
                     e.close()
-                api_err = SystemOneApiError(code, err_text)
+                api_err = SystemOneApiError(code, err_text, provider=self.provider)
                 if not api_err.is_retryable or attempt == 2:
                     raise api_err from None
             except OSError as e:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("System One query exceeded the caller's deadline") from None
                 if attempt == 2:
-                    raise SystemOneApiError(None, f"Network error: {e}") from None
+                    raise SystemOneApiError(None, f"Network error: {e}", provider=self.provider) from None
             backoff = 0.5 * (2**attempt)
             if deadline is not None and deadline - time.monotonic() <= backoff:
                 raise TimeoutError("System One retry would exceed the caller's deadline")
             time.sleep(backoff)
 
-        raise SystemOneApiError(None, "System One API failed after retries")
+        raise SystemOneApiError(None, "System One API failed after retries", provider=self.provider)

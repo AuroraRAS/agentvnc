@@ -4,9 +4,10 @@
 Thin CLI entrypoint and backwards-compatible re-export facade for the modular
 ``vnc_agent`` package.
 
-Implements official Gemini Computer Use, Interactions, and File Search APIs:
+Implements official Gemini Computer Use, Interactions, Decisions, and File Search APIs:
   https://aistudio.google.com/docs/computer-use
   https://aistudio.google.com/docs/interactions-overview
+  https://aistudio.google.com/docs/decisions-api
   https://aistudio.google.com/docs/file-search
   https://aistudio.google.com/docs/tools
 """

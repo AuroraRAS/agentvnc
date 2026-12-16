@@ -578,6 +578,18 @@ class SystemOneHostEngine:
         self.monotonic = monotonic_fn
         self.ocr_fn = ocr_fn
 
+    @property
+    def supports_box(self) -> bool:
+        return bool(getattr(self.s1_client, "supports_box", True))
+
+    def _require_box_support(self, feature: str) -> None:
+        if not self.supports_box:
+            provider = getattr(self.s1_client, "provider", "gemini")
+            raise ValueError(
+                f"{feature} requires bounding-box ('box') support, which is not available with "
+                f"System One provider {provider!r} (use --system-one-provider typesafe)."
+            )
+
     def _capture_frame(self) -> FrameSnapshot:
         frame = self.executor.capture_rgb_frame()
         if not frame.timestamp:
@@ -633,6 +645,29 @@ class SystemOneHostEngine:
             raise TimeoutError("Wait deadline reached before inference")
         metrics["s1_calls"] += 1
         resp = self.s1_client.query(state=state, questions=questions, image_assets=image_assets, timeout=timeout)
+        usage = resp.get("usage") if isinstance(resp, dict) else None
+        if isinstance(usage, dict):
+            for src_key, dst_key in (
+                ("total_input_tokens", "s1_input_tokens"),
+                ("total_output_tokens", "s1_output_tokens"),
+                ("total_tokens", "s1_total_tokens"),
+            ):
+                val = usage.get(src_key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    metrics[dst_key] = metrics.get(dst_key, 0) + int(val)
+            by_mod = usage.get("input_tokens_by_modality")
+            if isinstance(by_mod, list):
+                for item in by_mod:
+                    if not isinstance(item, dict):
+                        continue
+                    mod = str(item.get("modality") or "").strip().lower()
+                    tok = item.get("tokens")
+                    if not isinstance(tok, (int, float)) or isinstance(tok, bool):
+                        continue
+                    if mod == "text":
+                        metrics["s1_text_input_tokens"] = metrics.get("s1_text_input_tokens", 0) + int(tok)
+                    elif mod == "image":
+                        metrics["s1_image_input_tokens"] = metrics.get("s1_image_input_tokens", 0) + int(tok)
         if deadline is not None and self.monotonic() >= deadline:
             raise TimeoutError("Wait deadline reached during inference")
         return resp.get("answers", {})
@@ -718,8 +753,10 @@ class SystemOneHostEngine:
             global_floor = max(global_floor, caller_box_min_conf)
             crop_floor = max(crop_floor, caller_box_min_conf)
 
-        if include_crop_box_check and box_conf < global_floor:
-            return False, f"global box confidence {box_conf:.3f} < {global_floor:.2f}"
+        if include_crop_box_check:
+            self._require_box_support("crop box verification")
+            if box_conf < global_floor:
+                return False, f"global box confidence {box_conf:.3f} < {global_floor:.2f}"
 
         if not _box_center_in_roi(box_norm, roi_norm):
             return False, f"box center outside roi {list(roi_norm)}"
@@ -889,16 +926,26 @@ class SystemOneHostEngine:
         }
         if reconcile_summary is not None:
             outcome["reconcile_summary"] = reconcile_summary
+        out_metrics: Dict[str, int] = {
+            "steps_executed": int(metrics.get("steps_executed", 0)),
+            "s1_calls": int(metrics.get("s1_calls", 0)),
+            "elapsed_ms": elapsed_ms,
+        }
+        for k in (
+            "s1_input_tokens",
+            "s1_output_tokens",
+            "s1_total_tokens",
+            "s1_text_input_tokens",
+            "s1_image_input_tokens",
+        ):
+            if k in metrics:
+                out_metrics[k] = int(metrics[k])
         result: Dict[str, Any] = {
             "tool": tool_name,
             "status": status,
             "breaker_code": breaker_code,
             "detail": detail,
-            "metrics": {
-                "steps_executed": int(metrics.get("steps_executed", 0)),
-                "s1_calls": int(metrics.get("s1_calls", 0)),
-                "elapsed_ms": elapsed_ms,
-            },
+            "metrics": out_metrics,
             "outcome": outcome,
             "visual_evidence": evidence_labels,
             "fsm_states": list(fsm_trace or []),
@@ -1003,6 +1050,15 @@ class SystemOneHostEngine:
                 locate_desc = raw_locate.strip()
             elif isinstance(raw_locate, dict) and str(raw_locate.get("instructions") or "").strip():
                 locate_desc = str(raw_locate["instructions"]).strip()
+
+            if not self.supports_box:
+                if pred.pred_type == "box":
+                    self._require_box_support("wait_until.condition (type='box')")
+                for i, ip in enumerate(interrupt_preds):
+                    if ip.pred_type == "box":
+                        self._require_box_support(f"wait_until.interrupt_predicates[{i}]")
+                if locate_desc:
+                    self._require_box_support("wait_until.locate_box")
 
             baseline = self._capture_frame()
             final_frame = baseline
@@ -1302,6 +1358,15 @@ class SystemOneHostEngine:
                 for i, ip in enumerate(args.get("interrupt_predicates") or [])
             ]
 
+            if not self.supports_box:
+                if on_match_mode == "click_target_box":
+                    self._require_box_support("loop_until.on_match (mode='click_target_box')")
+                if stop_pred.pred_type == "box":
+                    self._require_box_support("loop_until.stop_predicate (type='box')")
+                for i, ip in enumerate(interrupt_preds):
+                    if ip.pred_type == "box":
+                        self._require_box_support(f"loop_until.interrupt_predicates[{i}]")
+
             baseline = self._capture_frame()
             final_frame = baseline
             prev_frame: Optional[FrameSnapshot] = None
@@ -1328,6 +1393,18 @@ class SystemOneHostEngine:
 
                 if step_idx > 0 and prev_frame is not None:
                     prog_ssim = compute_ssim(prev_frame, cur_frame, roi=progress_roi)
+                    if prog_ssim >= ssim_stall and hasattr(self.executor, "refresh_framebuffer"):
+                        if self.executor.refresh_framebuffer(timeout=0.5):
+                            cur_frame = self._capture_frame()
+                            final_frame = cur_frame
+                            if not ignore_scene_change:
+                                scene_ssim = compute_ssim(baseline, cur_frame)
+                                if scene_ssim < FULL_SCREEN_INTERRUPT_SSIM:
+                                    status = "interrupted"
+                                    breaker_code = CB_INTERRUPT
+                                    detail = f"Full-screen SSIM dropped to {scene_ssim:.3f} (< {FULL_SCREEN_INTERRUPT_SSIM:.2f})"
+                                    break
+                            prog_ssim = compute_ssim(prev_frame, cur_frame, roi=progress_roi)
                     if prog_ssim >= ssim_stall:
                         consecutive_stalls += 1
                         if fallback_action is not None and not using_fallback:
@@ -1766,6 +1843,23 @@ class SystemOneHostEngine:
                 normalize_predicate(ip, risk_tier="interrupt", name=f"interrupt_predicates[{i}]")
                 for i, ip in enumerate(args.get("interrupt_predicates") or [])
             ]
+
+            if not self.supports_box:
+                if locate_mode == "dynamic_box":
+                    self._require_box_support("batch_apply.locate_mode='dynamic_box'")
+                if item_action == "click_target_box":
+                    self._require_box_support("batch_apply.item_action='click_target_box'")
+                if item_pred.pred_type == "box":
+                    self._require_box_support("batch_apply.item_predicate (type='box')")
+                if _slot_predicates:
+                    for sid_key, spred in _slot_predicates.items():
+                        if spred.pred_type == "box":
+                            self._require_box_support(f"batch_apply slot predicate {sid_key!r}")
+                for i, ip in enumerate(interrupt_preds):
+                    if ip.pred_type == "box":
+                        self._require_box_support(f"batch_apply.interrupt_predicates[{i}]")
+                if _locate_box_prompts:
+                    self._require_box_support("batch_apply box localization")
 
             baseline = _precaptured_frame if _precaptured_frame is not None else self._capture_frame()
             final_frame = baseline

@@ -665,16 +665,42 @@ class VncDesktopExecutor:
                 time.sleep(0.08)
         self.button_mask = 0
 
-    def capture_png(self, settle_delay: float = 0.45, max_wait: float = 1.2) -> Tuple[bytes, Dict[str, Any]]:
+    def refresh_framebuffer(self, timeout: float = 0.6) -> bool:
+        """Request a non-incremental full framebuffer update and wait briefly for it to finish."""
+        st_before, _ = self.client.request("GET_STATUS")
+        if not st_before.get("ok") or not st_before.get("ready"):
+            return False
+        base_seq = int(st_before.get("frame_seq", 0))
+        resp, _ = self.client.request("REQUEST_REFRESH")
+        if not resp.get("ok"):
+            return False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            st, _ = self.client.request("GET_STATUS")
+            if st.get("ok") and st.get("ready"):
+                if int(st.get("frame_seq", base_seq)) > base_seq and not st.get("updating"):
+                    return True
+            time.sleep(0.03)
+        return False
+
+    def capture_png(
+        self,
+        settle_delay: float = 0.45,
+        max_wait: float = 1.2,
+        refresh: bool = False,
+        refresh_timeout: float = 0.6,
+    ) -> Tuple[bytes, Dict[str, Any]]:
         if settle_delay > 0:
             time.sleep(settle_delay)
 
         deadline = time.monotonic() + max_wait
         last_seq = None
         stable_since = time.monotonic()
+        last_status: Dict[str, Any] = {}
         while time.monotonic() < deadline:
             st, _ = self.client.request("GET_STATUS")
             if st.get("ok") and st.get("ready"):
+                last_status = st
                 seq = st.get("frame_seq")
                 if seq != last_seq:
                     last_seq = seq
@@ -683,9 +709,21 @@ class VncDesktopExecutor:
                     break
             time.sleep(0.08)
 
+        refreshed = False
+        if refresh:
+            if not last_status:
+                st0, _ = self.client.request("GET_STATUS")
+                if st0.get("ok") and st0.get("ready"):
+                    last_status = st0
+            refreshed = self.refresh_framebuffer(timeout=refresh_timeout)
+
         hdr, pixels = self.client.request("GET_FRAME", format="RGB24")
         if not hdr.get("ok") or not hdr.get("changed"):
             raise RuntimeError(f"GET_FRAME failed: {hdr}")
+        if refreshed:
+            hdr["_refreshed"] = True
+            if last_status:
+                hdr["_pre_refresh_status"] = last_status
         self.width = int(hdr["width"])
         self.height = int(hdr["height"])
         png_bytes = encode_rgb24_png(self.width, self.height, pixels)
@@ -701,14 +739,18 @@ class VncDesktopExecutor:
             time.sleep(0.04)
 
     def _select_text_field(self) -> None:
-        # Legacy Windows edit controls, including the Save As filename box,
-        # do not always implement Ctrl+A.
+        # Legacy Windows edit controls (e.g. Save As filename) may not implement Ctrl+A,
+        # while legacy single-line inputs (e.g. IE6 <input>) can ignore Ctrl+Home / Ctrl+Shift+End.
+        # Pair document-level and line-level navigation so both single-line and multiline controls select all.
         self._hotkey_syms([KEY_MAP["ctrl"], KEY_MAP["home"]])
+        self._hotkey_syms([KEY_MAP["home"]])
         self._hotkey_syms([KEY_MAP["ctrl"], KEY_MAP["shift"], KEY_MAP["end"]])
+        self._hotkey_syms([KEY_MAP["shift"], KEY_MAP["end"]])
 
     def _clear_text_field(self) -> None:
         self._select_text_field()
-        self._hotkey_syms([KEY_MAP["backspace"]])
+        # Use Delete rather than BackSpace so an unfocused browser page never triggers Back navigation.
+        self._hotkey_syms([KEY_MAP["delete"]])
 
     def _type_text_impl(self, text: str, press_enter: bool) -> None:
         shift_held = False
@@ -1025,12 +1067,22 @@ class VncDesktopExecutor:
             px = denormalize_x(args["x"], self.width)
             py = denormalize_y(args["y"], self.height)
             direction = str(args.get("direction", "down")).lower()
-            magnitude = int(args.get("magnitude_in_pixels", 300))
             wheel_bits = {"up": 8, "down": 16, "left": 32, "right": 64}
             if direction not in wheel_bits:
                 raise ValueError(f"Unsupported scroll direction: {direction!r}")
             bit = wheel_bits[direction]
-            pulses = max(1, min(15, int(round(magnitude / 100.0))))
+            raw_clicks = args.get("magnitude_in_wheel_clicks")
+            if raw_clicks is not None:
+                clicks_f = float(raw_clicks)
+                if not math.isfinite(clicks_f):
+                    raise ValueError("scroll magnitude_in_wheel_clicks must be finite")
+                pulses = max(1, min(20, int(round(clicks_f))))
+            else:
+                raw_px = args.get("magnitude_in_pixels", 300)
+                px_f = float(300 if raw_px is None else raw_px)
+                if not math.isfinite(px_f):
+                    raise ValueError("scroll magnitude_in_pixels must be finite")
+                pulses = max(1, min(20, int(round(px_f / 100.0))))
             self._pointer(px, py, 0)
             time.sleep(0.04)
             for _ in range(pulses):

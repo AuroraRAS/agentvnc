@@ -1156,6 +1156,90 @@ class ReconcileUiStateTests(unittest.TestCase):
             gemini_srv.server_close()
             ts_srv.stop()
 
+    def test_reconcile_no_box_provider_read_only_and_guards(self) -> None:
+        frame = make_rgb_frame(800, 600)
+        exec_stub = FakeFsmExecutor([frame])
+        client = ScriptedSystemOneClient(
+            lambda *_: {"q": {"type": "noul", "noul": 0.996, "confidence": 0.996}},
+            supports_box=False,
+            provider="gemini",
+        )
+        engine = SystemOneHostEngine(exec_stub, client)
+
+        res_ro = engine.run_reconcile_ui_state({
+            "risk_level": "read_only",
+            "fields": [
+                {
+                    "id": "status_chk",
+                    "control_type": "checkbox",
+                    "locator_prompt": "Status checkbox",
+                    "desired_value": "checked",
+                    "roi": [100, 100, 200, 300],
+                },
+            ],
+        })
+        self.assertEqual(res_ro["status"], "completed")
+        self.assertEqual(res_ro["outcome"]["reconcile_summary"]["fields"][0]["status"], "already_matched")
+
+        res_field_ro = engine.run_reconcile_ui_state({
+            "risk_level": "reversible",
+            "fields": [
+                {
+                    "id": "status_chk",
+                    "control_type": "checkbox",
+                    "locator_prompt": "Status checkbox",
+                    "desired_value": "checked",
+                    "risk_level": "read_only",
+                    "roi": [100, 100, 200, 300],
+                },
+            ],
+        })
+        self.assertEqual(res_field_ro["status"], "completed")
+
+        res_irr = engine.run_reconcile_ui_state({
+            "risk_level": "irreversible",
+            "fields": [
+                {
+                    "id": "pay_btn",
+                    "control_type": "checkbox",
+                    "locator_prompt": "Pay now checkbox",
+                    "desired_value": "checked",
+                    "roi": [100, 100, 200, 300],
+                },
+            ],
+        })
+        self.assertEqual(res_irr["breaker_code"], CB_SAFETY_GUARD)
+
+        calls_before = len(client.calls)
+        with self.assertRaises(ValueError):
+            engine.run_reconcile_ui_state({
+                "risk_level": "reversible",
+                "fields": [
+                    {
+                        "id": "name_txt",
+                        "control_type": "text",
+                        "locator_prompt": "Name field",
+                        "desired_value": "Alice",
+                        "roi": [100, 100, 200, 300],
+                    },
+                ],
+            })
+        with self.assertRaises(ValueError):
+            engine.run_reconcile_ui_state({
+                "risk_level": "read_only",
+                "interrupt_predicates": [{"type": "box", "instructions": "Error dialog"}],
+                "fields": [
+                    {
+                        "id": "status_chk",
+                        "control_type": "checkbox",
+                        "locator_prompt": "Status checkbox",
+                        "desired_value": "checked",
+                        "roi": [100, 100, 200, 300],
+                    },
+                ],
+            })
+        self.assertEqual(len(client.calls), calls_before)
+
 
 if __name__ == "__main__":
     unittest.main()

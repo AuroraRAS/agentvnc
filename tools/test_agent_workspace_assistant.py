@@ -1184,11 +1184,80 @@ class WorkspaceAndAssistantTests(unittest.TestCase):
         for action in ("click_and_type", "paste_text_at"):
             with self.subTest(action=action), mock.patch.object(executor, "_hotkey_syms") as hotkey:
                 executor.execute(action, {"x": 430, "y": 688, "text": "report.txt", "clear_existing": True})
-                self.assertEqual(hotkey.call_args_list[:3], [
+                self.assertEqual(hotkey.call_args_list[:5], [
                     mock.call([0xFFE3, 0xFF50]),
+                    mock.call([0xFF50]),
                     mock.call([0xFFE3, 0xFFE1, 0xFF57]),
-                    mock.call([0xFF08]),
+                    mock.call([0xFFE1, 0xFF57]),
+                    mock.call([0xFFFF]),
                 ])
+
+    def test_scroll_wheel_clicks_and_action_model_result(self) -> None:
+        executor = agent_mod.VncDesktopExecutor(FakeAgentClient())  # type: ignore[arg-type]
+        executor.width, executor.height = 1024, 768
+        with mock.patch.object(executor, "_pointer") as ptr:
+            r_clicks = executor.execute("scroll", {"x": 200, "y": 400, "direction": "down", "magnitude_in_wheel_clicks": 8})
+            self.assertEqual(r_clicks["pulses"], 8)
+            self.assertEqual(sum(1 for c in ptr.call_args_list if c.args[2] == 16), 8)
+
+            ptr.reset_mock()
+            r_cap = executor.execute("scroll", {"x": 200, "y": 400, "direction": "up", "magnitude_in_wheel_clicks": 50})
+            self.assertEqual(r_cap["pulses"], 20)
+            self.assertEqual(sum(1 for c in ptr.call_args_list if c.args[2] == 8), 20)
+
+            ptr.reset_mock()
+            r_px = executor.execute("scroll", {"x": 200, "y": 400, "direction": "down", "magnitude_in_pixels": 600})
+            self.assertEqual(r_px["pulses"], 6)
+
+            ptr.reset_mock()
+            r_def = executor.execute("scroll", {"x": 200, "y": 400, "direction": "down"})
+            self.assertEqual(r_def["pulses"], 3)
+
+        with self.assertRaises(ValueError):
+            executor.execute("scroll", {"x": 200, "y": 400, "direction": "down", "magnitude_in_wheel_clicks": float("nan")})
+
+        from vnc_agent.runner import action_model_result
+
+        click_res = {
+            "status": "ok",
+            "pixel_x": 512,
+            "pixel_y": 384,
+            "verification": {"frame_changed": True, "damage_delta": 12, "frame_seq_delta": 1, "resized": False},
+        }
+        self.assertEqual(action_model_result("click", click_res, turn_frame_changed=True), {"status": "ok"})
+
+        no_change_res = {
+            "status": "ok",
+            "pixel_x": 512,
+            "pixel_y": 384,
+            "verification": {"frame_changed": False, "damage_delta": 0, "frame_seq_delta": 0, "resized": False},
+        }
+        self.assertEqual(
+            action_model_result("click", no_change_res, turn_frame_changed=False),
+            {"status": "ok", "frame_changed": False},
+        )
+        self.assertEqual(action_model_result("click", no_change_res, turn_frame_changed=True), {"status": "ok"})
+
+        resize_res = {
+            "status": "ok",
+            "verification": {"frame_changed": True, "resized": True, "width": 1280, "height": 720},
+        }
+        self.assertEqual(
+            action_model_result("click", resize_res, turn_frame_changed=True),
+            {"status": "ok", "resized": True, "width": 1280, "height": 720},
+        )
+
+        paste_res = {"status": "ok", "chars_pasted": 3, "bytes": 9, "text_verified": False, "press_enter": False}
+        self.assertEqual(
+            action_model_result("paste_text_at", paste_res, turn_frame_changed=True),
+            {"status": "ok", "text_verified": False, "press_enter": False},
+        )
+
+        err_res = {"error": "Timeout", "pixel_x": 1}
+        self.assertIs(action_model_result("click", err_res, turn_frame_changed=False), err_res)
+
+        clip_res = {"status": "ok", "text": "copied value"}
+        self.assertIs(action_model_result("clipboard_get", clip_res, turn_frame_changed=True), clip_res)
 
     def test_extract_server_tool_events_and_citations(self) -> None:
         interaction = {
