@@ -690,6 +690,15 @@ def run_reconcile_ui_state(
                 fsm_trace=fsm_trace,
             )
 
+        if not engine.supports_box:
+            for i, ip in enumerate(interrupt_preds):
+                if ip.pred_type == "box":
+                    engine._require_box_support(f"reconcile_ui_state.interrupt_predicates[{i}]")
+            if top_risk != "read_only" and any(sp.risk_level != "read_only" for sp in specs):
+                engine._require_box_support(
+                    "reconcile_ui_state with writable fields (set risk_level='read_only' to verify without editing)"
+                )
+
         # -------------------------------------------------------------------
         # Runtime helpers & state
         # -------------------------------------------------------------------
@@ -744,6 +753,15 @@ def run_reconcile_ui_state(
             sub_m = sub_res.get("metrics") or {}
             metrics["s1_calls"] += int(sub_m.get("s1_calls", 0))
             metrics["steps_executed"] += int(sub_m.get("steps_executed", 0))
+            for k in (
+                "s1_input_tokens",
+                "s1_output_tokens",
+                "s1_total_tokens",
+                "s1_text_input_tokens",
+                "s1_image_input_tokens",
+            ):
+                if k in sub_m:
+                    metrics[k] = metrics.get(k, 0) + int(sub_m[k])
 
         def _effective_tier(spec: ReconcileFieldSpec) -> str:
             return "read_only" if "read_only" in (top_risk, spec.risk_level) else "reversible"
@@ -1016,6 +1034,7 @@ def run_reconcile_ui_state(
         ) -> Tuple[Optional[List[int]], float, bool, bool]:
             """Run single-frame ``box`` localization inside ``spec.roi`` with 1x gray/context retry."""
             nonlocal cur_frame, final_frame
+            engine._require_box_support("reconcile_ui_state control localization")
             tier = _effective_tier(spec)
             tier_cfg = RISK_TIER_THRESHOLDS[tier]
             global_floor = max(
@@ -2436,7 +2455,7 @@ def run_reconcile_ui_state(
 
                 # 2. Batched observation for binary / dropdown-with-options / slider controls in wave
                 writable_specs = [sp for sp in active_wave_specs if _effective_tier(sp) != "read_only"]
-                batch_obs_map, halted = _batch_observe_fields(writable_specs, cur_frame, request_boxes=True)
+                batch_obs_map, halted = _batch_observe_fields(writable_specs, cur_frame, request_boxes=engine.supports_box)
                 if halted:
                     break
 

@@ -16,6 +16,10 @@ DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_ASSISTANT_MODEL = "gemini-3.8-flash"
 DEFAULT_SYSTEM_ONE_MODEL = "jev-latest"
 TYPESAFE_SYSTEM_ONE_URL = "https://api.typesafe.ai/v1/systemone"
+DEFAULT_GEMINI_DECISION_MODEL = "gemini-decision-2"
+GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+SYSTEM_ONE_PROVIDERS: Tuple[str, ...] = ("auto", "typesafe", "gemini")
+SYSTEM_ONE_IMAGE_RESOLUTIONS: Tuple[str, ...] = ("default", "low", "medium", "high", "ultra_high")
 DEFAULT_VNCVIEWER = os.path.join(REPO_ROOT, "build", "vncviewer", "vncviewer")
 DEFAULT_COMPUTER_USE_ENVIRONMENT = "desktop"
 
@@ -166,7 +170,7 @@ CUSTOM_FUNCTION_DECLARATIONS: List[Dict[str, Any]] = [
                 "x": {"type": "integer", "description": "Normalized X coordinate (0-1000)."},
                 "y": {"type": "integer", "description": "Normalized Y coordinate (0-1000)."},
                 "text": {"type": "string", "description": "UTF-8 text to paste into the target input."},
-                "clear_existing": {"type": "boolean", "description": "If true, select and delete existing field contents before pasting."},
+                "clear_existing": {"type": "boolean", "description": "If true, select and delete existing field contents before pasting. Only set true when replacing non-empty text."},
                 "press_enter": {"type": "boolean", "description": "If true, press Enter after an ASCII paste. Verify non-ASCII text in the screenshot first."},
                 "intent": {"type": "string", "description": "Short description of why you are pasting here."},
             },
@@ -186,7 +190,7 @@ CUSTOM_FUNCTION_DECLARATIONS: List[Dict[str, Any]] = [
                 "x": {"type": "integer", "description": "Normalized X coordinate (0-1000)."},
                 "y": {"type": "integer", "description": "Normalized Y coordinate (0-1000)."},
                 "text": {"type": "string", "description": "ASCII text to type into the focused widget."},
-                "clear_existing": {"type": "boolean", "description": "If true, select and delete existing field contents before typing."},
+                "clear_existing": {"type": "boolean", "description": "If true, select and delete existing field contents before typing. Only set true when replacing non-empty text."},
                 "press_enter": {"type": "boolean", "description": "If true, press Enter after typing."},
                 "intent": {"type": "string", "description": "Short description of why you are typing here."},
             },
@@ -1289,7 +1293,8 @@ non-consequential task or encounter a condition defined in Rule 1.
 
 ## VNC Desktop Execution & Optimization Guidelines:
 * **Prefer Custom Deterministic Macros:** When available, prefer `paste_text_at`, `click_and_type`, `clipboard_get`, `clipboard_set`, and `get_desktop_status` over multi-step click+type sequences; they execute deterministically and return compact text-only status results without extra round-trips.
-* **Parallel Batching & Intent:** Always provide a clear `intent` argument on actions. Only batch independent actions in a single turn when their order is deterministic and does not depend on intermediate visual layout changes.
+* **Parallel Batching & Intent:** Always provide a clear `intent` argument on actions. Batch independent actions in one turn whenever their coordinates cannot shift from earlier steps — for example, actions across separate panels, or the final action in a panel followed by a static control above or outside it (such as a pagination button). Do NOT batch multiple clicks inside a list or table that reorders on click, and do NOT click or `click_and_type` another control on the same horizontal row in the same turn right after typing into a field that shows an inline validation badge or requires blur to validate — press `Tab` (or click a neutral spot) and inspect the next screenshot first, because the validation label can wrap and shift neighboring inputs during the batch.
+* **Avoid Idle Polling Turns:** When clicking a trigger that starts a known delayed/asynchronous operation (build, validation, load), batch `wait_until` right after the click in the same turn (when System One is enabled), or proceed with independent work in another panel before re-checking.
 * **Visual Verification Before Form Commit/Close:** Do NOT batch form text/number entry (`click_and_type`, `paste_text_at`, `type`) with form-closing or commit buttons (`OK`, `Save`, `保存`, `作成完了`, `Confirm`, `Submit`) in the same turn. Enter the values first, visually verify exact cell/column placement on the resulting screenshot, and commit/close on the following turn.
 * **Verify exact pasted text before saving:** Use `paste_text_at` or `clipboard_set` for non-ASCII or multiline text. A successful paste action means Ctrl+V was sent. Inspect the screenshot and compare the pasted characters and spaces with the requested text. For copyable text that must match exactly, select it and use `clipboard_verify_selection` before saving. If verification shows a mismatch, correct the text and verify again. If you cannot obtain the requested text, stop before saving or submitting and report the mismatch.
 * **Verification:** When creating or saving a file on the Desktop, make sure the file is saved and verify on the screenshot that it exists on the Desktop before finishing.
@@ -1322,11 +1327,24 @@ COORDINATION_SYSTEM_INSTRUCTION = """## Asynchronous Research Assistant & Marker
 """
 
 SYSTEM_ONE_SYSTEM_INSTRUCTION = """## System One desktop tools
-Use wait_until for a pending visual state, loop_until for repeated navigation, batch_apply for stable groups, and reconcile_ui_state when a form has several fields, dependent controls or inline validation. For fields revealed by another control, use depends_on and mark the revealing control triggers_relayout. Use commit_on_blur for validation on leaving a field.
-Coordinates are 0..1000. A BBox is [ymin,xmin,ymax,xmax]. A visual predicate is {type: noul|choice, instructions, expected_value?: boolean, criteria?: {label: description}, target_choices?: [label], min_confidence?, roi?}. Use tight regions containing all relevant evidence.
-HostAction is {type: hover|click|wheel_scroll, x, y, button?, count?, direction?, magnitude?}, {type: key_press, key}, or {type: drag_step, start_x, start_y, end_x, end_y}.
-Specify risk accurately. Keep final submissions, payments and destructive actions outside System One. After any handoff, inspect current visual evidence before continuing. A breaker may leave partial progress; check which changes landed before retrying.
+Prefer System One over repeated LLM turns for waiting, scrolling/paging, and bulk visual checks:
+* **Async waits (`wait_until`):** Prefer `wait_until` over `wait` whenever waiting for a delayed or asynchronous visible state. Batch a trigger `click` followed by `wait_until` in the same turn only when you know the click starts a delayed operation (if it may update immediately or reveal a new button, click first and inspect); the host executes the click, polls locally, and stops with one settled screenshot. In `instructions`, explicitly exclude intermediate cached or loading states when a later final state is required, and add an `interrupt_predicate` if a recovery or next-step prompt may appear.
+* **Repeated navigation (`loop_until`):** Use `loop_until` for multi-page tables/lists or long scrolling instead of clicking Next or scrolling once per turn. Add `interrupt_predicates` for paused, error, or modal states so the host hands back immediately for recovery, and pass a `fallback_action` (e.g. a scrollbar button or `Page_Down`) when scrolling custom containers.
+* **Stable groups (`batch_apply`):** Evaluate and optionally act on fixed, stable visible slots together; do not mutate lists that reorder on click (use `noop_collect` or act directly instead).
+* **Multi-field forms (`reconcile_ui_state`):** When box localization is supported, use for forms with several fields, dependent controls (`depends_on`, `triggers_relayout`), or `commit_on_blur` validation.
+Coordinates are 0..1000; BBox is `[ymin,xmin,ymax,xmax]`. Visual predicate: `{type: noul|choice, instructions, expected_value?: boolean, criteria?: {label: description}, target_choices?: [label], min_confidence?, roi?}` (use tight ROIs covering all relevant evidence).
+HostAction: `{type: hover|click|wheel_scroll, x, y, button?, count?, direction?, magnitude?}` (`magnitude` in px, default 300), `{type: key_press, key}`, or `{type: drag_step, start_x, start_y, end_x, end_y}`.
+Any action queued after a System One tool in the same turn is skipped so you can inspect the handoff. Keep final submissions, payments, and destructive actions outside System One, and check partial progress after any breaker before retrying.
 """
+
+SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION = (
+    "Active System One provider capability (no bounding boxes): `wait_until`, `loop_until` "
+    "(with `on_match.mode='none'` or `'action'`), and `batch_apply` (`locate_mode='fixed_slots'` with "
+    "`noop_collect` or `click_relative`) are fully supported — actively use them with tight caller-supplied ROIs "
+    "to collapse multi-turn waits and paging/scroll loops. Use `noul`/`choice` predicates only, omit `locate_box`, "
+    "`dynamic_box`, and `click_target_box`, and use `reconcile_ui_state` only with `risk_level='read_only'` "
+    "(edit forms directly with `click_and_type`/`click`)."
+)
 
 ASSISTANT_SYSTEM_INSTRUCTION = """You are the asynchronous **Research Assistant** collaborating with the **Computer Use Agent** (`computer_use`) via a shared local workspace and `.coord/` coordination markers.
 

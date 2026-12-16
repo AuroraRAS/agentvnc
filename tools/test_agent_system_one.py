@@ -3,18 +3,21 @@
 
 import argparse
 import base64
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 import shutil
 import socket
+import ssl
 import struct
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
 
@@ -33,21 +36,28 @@ from vnc_agent import (  # noqa: E402
     CB_INTERRUPT,
     CB_SAFETY_GUARD,
     CB_STALL,
+    DEFAULT_GEMINI_DECISION_MODEL,
+    DEFAULT_SYSTEM_ONE_MODEL,
     FSM_STATES,
     FrameSnapshot,
+    GEMINI_DECISIONS_URL,
     SYSTEM_ONE_FUNCTION_DECLARATIONS,
     SYSTEM_ONE_FUNCTION_NAMES,
+    SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION,
     SystemOneApiError,
     SystemOneClient,
     SystemOneHostEngine,
+    TYPESAFE_SYSTEM_ONE_URL,
     VncDesktopExecutor,
     adjudicate_predicate,
     build_tools_config,
     compute_pixel_diff_ratio,
     compute_ssim,
+    encode_rgb24_png,
     load_typesafe_api_key,
     normalize_predicate,
     prepare_image_for_system_one,
+    resolve_system_one_config,
     try_load_typesafe_api_key,
     validate_host_action,
 )
@@ -131,8 +141,15 @@ class FakeFsmExecutor:
 class ScriptedSystemOneClient:
     """Mock SystemOneClient recording requests and returning scripted responses."""
 
-    def __init__(self, responder: Callable[[int, Dict[str, Any], Dict[str, Any], Optional[Dict[str, Tuple[bytes, str]]]], Dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        responder: Callable[[int, Dict[str, Any], Dict[str, Any], Optional[Dict[str, Tuple[bytes, str]]]], Dict[str, Any]],
+        supports_box: bool = True,
+        provider: str = "typesafe",
+    ) -> None:
         self.responder = responder
+        self.supports_box = supports_box
+        self.provider = provider
         self.calls: List[Dict[str, Any]] = []
 
     def query(
@@ -180,7 +197,10 @@ class MockTypeSafeServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/v1/models":
+                if self.path == "/v1beta/models":
+                    self._send_json(200, {"models": [{"name": "models/gemini-decision-2"}]})
+                    return
+                if self.path.endswith("/models"):
                     self._send_json(200, {"models": [{"name": "jev-latest"}]})
                     return
                 self._send_json(404, {"detail": "not found"})
@@ -215,7 +235,7 @@ class MockTypeSafeServer:
                 else:
                     req_json = json.loads(raw_body.decode("utf-8"))
 
-                outer.requests.append({"headers": hdrs, "body": req_json, "parts": list(parts_bin.keys())})
+                outer.requests.append({"path": self.path, "headers": hdrs, "body": req_json, "parts": list(parts_bin.keys())})
                 code, resp_obj = outer.handler_fn(req_json, hdrs, parts_bin)
                 self._send_json(code, resp_obj)
 
@@ -223,6 +243,7 @@ class MockTypeSafeServer:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.server.server_port}/v1/systemone"
+        self.decisions_url = f"http://127.0.0.1:{self.server.server_port}/v1beta/decisions"
 
     def stop(self) -> None:
         self.server.shutdown()
@@ -265,8 +286,14 @@ class SystemOneUnitTests(unittest.TestCase):
                 self.assertIn(req, params["properties"])
 
         default_tools = build_tools_config(False, [], enable_custom_tools=True)
+        self.assertIs(default_tools[0]["enable_prompt_injection_detection"], True)
         default_names = {t["name"] for t in default_tools if t.get("type") == "function"}
         self.assertFalse(SYSTEM_ONE_FUNCTION_NAMES.intersection(default_names))
+
+        no_pid_tools = build_tools_config(
+            False, [], enable_custom_tools=True, enable_prompt_injection_detection=False
+        )
+        self.assertIs(no_pid_tools[0]["enable_prompt_injection_detection"], False)
 
         s1_tools = build_tools_config(False, [], enable_custom_tools=True, enable_system_one_tools=True)
         s1_names = {t["name"] for t in s1_tools if t.get("type") == "function"}
@@ -1127,6 +1154,931 @@ class SystemOneUnitTests(unittest.TestCase):
             gemini_srv.shutdown()
             gemini_srv.server_close()
             ts_srv.stop()
+
+    def test_resolve_system_one_config_and_client_validation(self) -> None:
+        self.assertEqual(
+            resolve_system_one_config(),
+            ("typesafe", DEFAULT_SYSTEM_ONE_MODEL, TYPESAFE_SYSTEM_ONE_URL),
+        )
+        self.assertEqual(
+            resolve_system_one_config("gemini"),
+            ("gemini", DEFAULT_GEMINI_DECISION_MODEL, GEMINI_DECISIONS_URL),
+        )
+        self.assertEqual(
+            resolve_system_one_config("auto", model="gemini-decision-1"),
+            ("gemini", "gemini-decision-1", GEMINI_DECISIONS_URL),
+        )
+        self.assertEqual(
+            resolve_system_one_config("auto", base_url="http://127.0.0.1:9000/v1beta/decisions"),
+            ("gemini", DEFAULT_GEMINI_DECISION_MODEL, "http://127.0.0.1:9000/v1beta/decisions"),
+        )
+        self.assertEqual(
+            resolve_system_one_config("auto", base_url="https://generativelanguage.googleapis.com/custom"),
+            ("gemini", DEFAULT_GEMINI_DECISION_MODEL, "https://generativelanguage.googleapis.com/custom"),
+        )
+        self.assertEqual(
+            resolve_system_one_config("typesafe", model="custom-model", base_url="https://example.test/s1"),
+            ("typesafe", "custom-model", "https://example.test/s1"),
+        )
+
+        with self.assertRaises(ValueError):
+            resolve_system_one_config("invalid")
+        with self.assertRaises(ValueError):
+            SystemOneClient(api_key="", provider="gemini")
+        with self.assertRaises(ValueError):
+            SystemOneClient(api_key="gem_k", provider="gemini", image_resolution="ultra")
+        with self.assertRaises(ValueError):
+            SystemOneClient(api_key="ts_k", provider="typesafe", image_resolution="high")
+
+        c_ts = SystemOneClient(api_key="ts_k")
+        self.assertEqual(c_ts.provider, "typesafe")
+        self.assertTrue(c_ts.supports_box)
+        c_gem = SystemOneClient(api_key="gem_k", provider="gemini", image_resolution="high")
+        self.assertEqual(c_gem.provider, "gemini")
+        self.assertEqual(c_gem.model, "gemini-decision-2")
+        self.assertEqual(c_gem.image_resolution, "high")
+        self.assertFalse(c_gem.supports_box)
+
+    def test_gemini_decisions_wire_format_questions_and_remapping(self) -> None:
+        captured: List[Dict[str, Any]] = []
+
+        def handler(req: Dict[str, Any], hdrs: Dict[str, str], parts: Dict[str, bytes]) -> Tuple[int, Dict[str, Any]]:
+            captured.append({"req": req, "hdrs": hdrs, "parts": parts})
+            answers: Dict[str, Any] = {}
+            for qk, qv in req["questions"].items():
+                if qv["type"] == "noul":
+                    answers[qk] = {"type": "noul", "noul": 0.997 if qk == "q_0" else 0.004, "confidence": 0.997}
+                elif qv["type"] == "choice":
+                    answers[qk] = {
+                        "type": "choice",
+                        "choice": "ready",
+                        "probabilities": {"ready": 0.95, "unreadable": 0.05},
+                        "confidence": 0.95,
+                    }
+                elif qv["type"] == "score":
+                    answers[qk] = {
+                        "type": "score",
+                        "score": 1.8,
+                        "legend": {"0": "Low", "1": "Med", "2": "High"},
+                        "probabilities": {"0": 0.05, "1": 0.1, "2": 0.85},
+                        "confidence": 0.88,
+                    }
+            return 200, {
+                "answers": answers,
+                "usage": {
+                    "total_input_tokens": 310,
+                    "input_tokens_by_modality": [{"modality": "image", "tokens": 258}, {"modality": "text", "tokens": 52}],
+                    "total_output_tokens": 0,
+                    "total_tokens": 310,
+                },
+            }
+
+        srv = MockTypeSafeServer(handler)
+        try:
+            tls_ctx = ssl.create_default_context()
+            client = SystemOneClient(
+                api_key="gem_test_key",
+                base_url=srv.decisions_url,
+                provider="gemini",
+                tls_context=tls_ctx,
+                image_resolution="medium",
+            )
+            img_bytes = make_rgb_frame(300, 300).to_png_bytes()
+            extra_bytes = make_rgb_frame(280, 280).to_png_bytes()
+
+            with mock.patch("urllib.request.urlopen", wraps=urllib.request.urlopen) as mock_urlopen:
+                resp = client.query(
+                    state={
+                        "slots": {"slot_0": "shared_ref"},
+                        "dup": "shared_ref",
+                        "meta": {"turn": 2},
+                    },
+                    questions={
+                        "q_0": {
+                            "type": "noul",
+                            "instructions": "Is the status ready?",
+                            "criteria": {"true_description": "Ready shown", "false_description": "Not ready"},
+                        },
+                        "bad.key": {
+                            "type": "choice",
+                            "instructions": "Pick state",
+                            "criteria": {"ready": 123, "unreadable": ""},
+                        },
+                        "severity": {
+                            "type": "score",
+                            "instructions": [{"type": "text", "text": "Rate severity"}],
+                            "criteria": ["Low", "Med", "High"],
+                        },
+                    },
+                    image_assets={
+                        "shared_ref": (img_bytes, "png"),
+                        "unref_ref": (extra_bytes, "jpeg"),
+                    },
+                )
+                self.assertEqual(mock_urlopen.call_args.kwargs["context"], tls_ctx)
+                models_resp = client.list_models()
+                self.assertEqual(models_resp["models"][0]["name"], "models/gemini-decision-2")
+
+            self.assertEqual(srv.requests[-1]["path"], "/v1beta/decisions")
+            hdrs = captured[-1]["hdrs"]
+            self.assertEqual(hdrs["x-goog-api-key"], "gem_test_key")
+            self.assertEqual(hdrs["content-type"], "application/json")
+            self.assertNotIn("authorization", hdrs)
+            self.assertNotIn("typesafe-danger-zone-images", hdrs)
+            self.assertNotIn("api-revision", hdrs)
+            self.assertEqual(captured[-1]["parts"], {})
+
+            wire = captured[-1]["req"]
+            self.assertEqual(wire["model"], "gemini-decision-2")
+            self.assertNotIn("state", wire)
+            self.assertNotIn("assets", wire)
+
+            # Check input blocks: remaining JSON text, shared image (deduped), unreferenced image
+            blocks = wire["input"]
+            self.assertEqual(blocks[0], {"type": "text", "text": '{"meta":{"turn":2}}'})
+            self.assertEqual(blocks[1], {"type": "text", "text": "\nImage `slots.slot_0`, `dup`:\n"})
+            self.assertEqual(blocks[2]["type"], "image")
+            self.assertEqual(blocks[2]["mime_type"], "image/png")
+            self.assertEqual(blocks[2]["resolution"], "medium")
+            self.assertEqual(blocks[3], {"type": "text", "text": "\nImage `unref_ref`:\n"})
+            self.assertEqual(blocks[4]["mime_type"], "image/jpeg")
+            self.assertEqual(blocks[4]["resolution"], "medium")
+
+            # Check key collision avoidance ("q_0" already used -> "bad.key" becomes "q_1")
+            self.assertIn("q_0", wire["questions"])
+            self.assertIn("q_1", wire["questions"])
+            self.assertNotIn("bad.key", wire["questions"])
+            self.assertEqual(wire["questions"]["q_1"]["criteria"], {"ready": "123", "unreadable": ""})
+
+            # Original keys restored and usage preserved
+            self.assertIn("bad.key", resp["answers"])
+            self.assertNotIn("q_1", resp["answers"])
+            self.assertEqual(resp["answers"]["q_0"]["noul"], 0.997)
+            self.assertEqual(resp["answers"]["severity"]["score"], 1.8)
+            self.assertEqual(resp["usage"]["total_output_tokens"], 0)
+
+            # Edge-case validation
+            with self.assertRaises(ValueError):
+                client.query(state={}, questions={"q": {"type": "noul", "instructions": "Empty?"}})
+            with self.assertRaises(ValueError):
+                client.query(state="ok", questions={"b": {"type": "box", "instructions": "button"}})
+            with self.assertRaises(ValueError):
+                client.query(
+                    state="ok",
+                    questions={"q": {"type": "noul", "instructions": "?", "criteria": {"bad_key": "x"}}},
+                )
+            with self.assertRaises(ValueError):
+                client.query(
+                    state="ok",
+                    questions={"q": {"type": "choice", "instructions": "?", "criteria": {" lead": "x", "b": "y"}}},
+                )
+            with self.assertRaises(ValueError):
+                client.query(
+                    state="ok",
+                    questions={"q": {"type": "score", "instructions": "?", "criteria": ["Ok", "  "]}},
+                )
+        finally:
+            srv.stop()
+
+    def test_gemini_decisions_errors_and_retries(self) -> None:
+        calls = {"n": 0}
+
+        def handler(req: Dict[str, Any], hdrs: Dict[str, str], parts: Dict[str, bytes]) -> Tuple[int, Dict[str, Any]]:
+            calls["n"] += 1
+            if req["input"][0]["text"] == "safety":
+                return 400, {"error": {"code": "safety", "message": "Request blocked due to safety violations."}}
+            if calls["n"] == 2:
+                return 503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "Service temporarily unavailable"}}
+            return 200, {"answers": {"q": {"type": "noul", "noul": 0.002, "confidence": 0.998}}}
+
+        srv = MockTypeSafeServer(handler)
+        try:
+            client = SystemOneClient(api_key="gem_k", base_url=srv.decisions_url, provider="gemini")
+            with self.assertRaises(SystemOneApiError) as ctx:
+                client.query(state="safety", questions={"q": {"type": "noul", "instructions": "Safe?"}})
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.error_type, "safety")
+            self.assertIn("Gemini Decisions API HTTP 400", str(ctx.exception))
+            self.assertEqual(calls["n"], 1)  # 400 is not retried
+
+            resp = client.query(state="ok", questions={"q": {"type": "noul", "instructions": "Ready?"}})
+            self.assertEqual(resp["answers"]["q"]["noul"], 0.002)
+            self.assertEqual(calls["n"], 3)  # 1 retry after 503
+        finally:
+            srv.stop()
+
+    def test_no_box_provider_guards_and_supported_flows(self) -> None:
+        base = make_rgb_frame(640, 480, bg=(240, 240, 240))
+        changed = make_rgb_frame(640, 480, bg=(240, 240, 240), rects=[(50, 50, 120, 120, (10, 180, 20))])
+        exec_stub = FakeFsmExecutor([base, changed, changed])
+        clock = FakeClock()
+
+        def responder(idx: int, state: Dict[str, Any], questions: Dict[str, Any], assets: Any) -> Dict[str, Any]:
+            ans: Dict[str, Any] = {}
+            for k in questions:
+                if k == "confirm_noul":
+                    ans[k] = {"type": "noul", "noul": 0.998, "confidence": 0.998}
+                elif k.startswith("eval_"):
+                    ans[k] = {"type": "noul", "noul": 0.96 if "row.1" in k else 0.004, "confidence": 0.996}
+                else:
+                    ans[k] = {"type": "noul", "noul": 0.995, "confidence": 0.995}
+            return ans
+
+        client = ScriptedSystemOneClient(responder, supports_box=False, provider="gemini")
+        engine = SystemOneHostEngine(exec_stub, client, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic)
+
+        # wait_until, loop_until (none / action), and batch_apply (fixed_slots + noop_collect / click_relative) succeed
+        res_wait = engine.run_wait_until({"condition": {"type": "noul", "instructions": "Ready?"}, "settle_delay_ms": 0})
+        self.assertEqual(res_wait["status"], "matched")
+
+        res_loop = engine.run_loop_until({
+            "stop_predicate": {"type": "noul", "instructions": "Found?"},
+            "step_action": {"type": "key_press", "key": "Page_Down"},
+            "on_match": {"mode": "action", "action": {"type": "key_press", "key": "Return"}},
+            "settle_delay_ms": 0,
+        })
+        self.assertEqual(res_loop["status"], "matched")
+
+        res_batch = engine.run_batch_apply({
+            "item_predicate": {"type": "noul", "instructions": "Pending?"},
+            "item_action": "click_relative",
+            "locate_mode": "fixed_slots",
+            "slots": [{"id": "row.1", "roi": [50, 50, 120, 120]}, {"id": "row.2", "roi": [150, 50, 220, 120]}],
+            "settle_delay_ms": 0,
+        })
+        self.assertEqual(res_batch["status"], "completed")
+        self.assertEqual(res_batch["outcome"]["batch_summary"]["mutations_executed"], 1)
+
+        # Unsupported box features fail immediately at S0 without making API calls
+        calls_before = len(client.calls)
+        unsupported_calls = [
+            ("wait_until", {"condition": {"type": "noul", "instructions": "Ready?"}, "locate_box": "OK button"}),
+            ("wait_until", {"condition": {"type": "box", "instructions": "OK button"}}),
+            ("wait_until", {
+                "condition": {"type": "noul", "instructions": "Ready?"},
+                "interrupt_predicates": [{"type": "box", "instructions": "Error dialog"}],
+            }),
+            ("loop_until", {
+                "stop_predicate": {"type": "noul", "instructions": "Visible?"},
+                "step_action": {"type": "key_press", "key": "Page_Down"},
+                "on_match": {"mode": "click_target_box", "target_description": "target row"},
+            }),
+            ("batch_apply", {
+                "item_predicate": {"type": "noul", "instructions": "Match?"},
+                "item_action": "noop_collect",
+                "locate_mode": "dynamic_box",
+                "dynamic_box_prompts": ["item row"],
+            }),
+            ("batch_apply", {
+                "item_predicate": {"type": "noul", "instructions": "Match?"},
+                "item_action": "click_target_box",
+                "locate_mode": "fixed_slots",
+                "slots": [{"id": "r1", "roi": [10, 10, 50, 50]}],
+                "target_description": "checkbox",
+            }),
+        ]
+        for tool_name, t_args in unsupported_calls:
+            with self.assertRaises(ValueError):
+                engine.execute_tool(tool_name, t_args)
+        self.assertEqual(len(client.calls), calls_before)
+
+        # Irreversible safety guard still returns CB_SAFETY_GUARD before box check
+        irr_loop = engine.run_loop_until({
+            "stop_predicate": {"type": "noul", "instructions": "Buy now button visible?"},
+            "step_action": {"type": "key_press", "key": "Page_Down"},
+            "on_match": {"mode": "click_target_box", "target_description": "Buy now"},
+            "risk_tier": "irreversible",
+        })
+        self.assertEqual(irr_loop["breaker_code"], CB_SAFETY_GUARD)
+
+        # Tool declarations adapt when system_one_supports_box=False
+        no_box_tools = build_tools_config(
+            False, [], enable_custom_tools=True, enable_system_one_tools=True, system_one_supports_box=False
+        )
+        by_name = {t["name"]: t for t in no_box_tools if t.get("type") == "function"}
+        self.assertNotIn("locate_box", by_name["wait_until"]["parameters"]["properties"])
+        self.assertNotIn("dynamic_box_prompts", by_name["batch_apply"]["parameters"]["properties"])
+        self.assertIn("target_description", by_name["batch_apply"]["parameters"]["properties"])
+        self.assertIn("read-only", by_name["reconcile_ui_state"]["description"].lower())
+        rec_props = by_name["reconcile_ui_state"]["parameters"]["properties"]
+        for omitted in (
+            "allow_scroll",
+            "scroll_action",
+            "max_scroll_steps",
+            "blur_action",
+            "neutral_blur_point",
+            "max_reconcile_passes",
+            "max_retries_per_field",
+            "settle_delay_ms",
+            "relayout_timeout_ms",
+            "relayout_poll_interval_ms",
+            "max_total_actions",
+        ):
+            self.assertNotIn(omitted, rec_props)
+        for retained in ("fields", "risk_level", "container_roi", "interrupt_predicates", "ignore_scene_change", "intent"):
+            self.assertIn(retained, rec_props)
+
+    def test_end_to_end_run_agent_with_gemini_decisions_and_missing_typesafe_key(self) -> None:
+        sock_path = os.path.join(self.tmp, "agent_gem.sock")
+        frame = make_rgb_frame(640, 480, bg=(235, 235, 235), frame_seq=1)
+        stop_event = threading.Event()
+
+        def sock_server() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(4)
+            srv.settimeout(0.2)
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    while not stop_event.is_set():
+                        try:
+                            hdr_len_b = conn.recv(8)
+                        except OSError:
+                            break
+                        if len(hdr_len_b) < 8:
+                            break
+                        hlen, plen = struct.unpack("!II", hdr_len_b)
+                        hraw = conn.recv(hlen)
+                        if plen:
+                            conn.recv(plen)
+                        req = json.loads(hraw.decode("utf-8"))
+                        cmd = req.get("cmd")
+                        if cmd == "GET_STATUS":
+                            rh = {
+                                "id": req["id"], "ok": True, "connected": True, "ready": True,
+                                "width": frame.width, "height": frame.height, "desktop_name": "stub",
+                                "frame_seq": 1, "damage_count": 1, "resize_count": 0, "updating": False,
+                                "has_clipboard": False,
+                            }
+                            rb = json.dumps(rh).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), 0) + rb)
+                        elif cmd == "GET_FRAME":
+                            rh = {
+                                "id": req["id"], "ok": True, "changed": True,
+                                "width": frame.width, "height": frame.height, "frame_seq": 1,
+                            }
+                            rb = json.dumps(rh).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), len(frame.rgb_bytes)) + rb + frame.rgb_bytes)
+                        else:
+                            rb = json.dumps({"id": req["id"], "ok": True}).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), 0) + rb)
+            srv.close()
+
+        t = threading.Thread(target=sock_server, daemon=True)
+        t.start()
+
+        gemini_backend = MockGeminiBackend()
+        gemini_srv = start_mock_gemini_server(gemini_backend)
+        decisions_srv = MockTypeSafeServer(
+            lambda req, hdrs, parts: (
+                200,
+                {
+                    "answers": {"condition": {"type": "noul", "noul": 0.996, "confidence": 0.996}},
+                    "usage": {
+                        "total_input_tokens": 310,
+                        "input_tokens_by_modality": [
+                            {"modality": "text", "tokens": 52},
+                            {"modality": "image", "tokens": 258},
+                        ],
+                        "total_output_tokens": 0,
+                        "total_tokens": 310,
+                    },
+                },
+            )
+        )
+
+        def scripted_gemini(req_body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+            if len(gemini_backend.interaction_requests) == 1:
+                return 200, {
+                    "id": "int_1",
+                    "status": "requires_action",
+                    "outputs": [{
+                        "type": "function_call",
+                        "id": "call_wait_1",
+                        "name": "wait_until",
+                        "arguments": {
+                            "condition": {"type": "noul", "instructions": "Is the badge ready?"},
+                            "settle_delay_ms": 0,
+                        },
+                    }],
+                }
+            return 200, {
+                "id": "int_2",
+                "status": "completed",
+                "outputs": [{"type": "text", "text": "Badge confirmed."}],
+            }
+
+        gemini_backend.scripted_handler = scripted_gemini
+        gemini_key = os.path.join(self.tmp, "gemini.key")
+        with open(gemini_key, "w", encoding="utf-8") as f:
+            f.write("gem_live_key\n")
+        missing_ts_key = os.path.join(self.tmp, "missing_typesafe.key")
+
+        args = argparse.Namespace(
+            prompt="Wait for badge",
+            socket=sock_path,
+            vnc_host="localhost:5900",
+            vncviewer_bin="vncviewer",
+            legacy_clipboard_encoding=None,
+            api_key_file=gemini_key,
+            rsa2048=True,
+            model="gemini-4-hydrogen",
+            max_turns=4,
+            log_dir=os.path.join(self.tmp, "logs_gem"),
+            workspace=os.path.join(self.tmp, "ws_gem"),
+            assistant_model="gemini-3.8-flash",
+            assistant_thinking_level="default",
+            assistant_max_turns=4,
+            no_assistant=True,
+            no_web_search=True,
+            file_search_store=None,
+            thinking_level="low",
+            recovery_thinking_level="high",
+            exclude_actions=None,
+            no_custom_tools=False,
+            auto_confirm=False,
+            strict_safety=False,
+            windowed=False,
+            collaborate=False,
+            one_shot=True,
+            action_delay=0.0,
+            ftp=False,
+            no_ftp=True,
+            ftp_url=None,
+            ftp_port=0,
+            ftp_bind_address="127.0.0.1",
+            ftp_username="",
+            ftp_password="",
+            ftp_protocol="Auto",
+            ftp_timeout=10.0,
+            typesafe_key_file=missing_ts_key,
+            system_one_provider="gemini",
+            system_one_model=None,
+            system_one_url=decisions_srv.decisions_url,
+            system_one_image_resolution="high",
+            system_one=False,
+            no_system_one=False,
+        )
+
+        try:
+            with mock.patch("vnc_agent.interactions.INTERACTIONS_URL", f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions"), \
+                 mock.patch("vnc_agent.runner.InteractionsClient", side_effect=lambda **kw: agent_mod.InteractionsClient(base_url=f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions", **kw)), \
+                 mock.patch("urllib.request.urlopen", wraps=urllib.request.urlopen) as mock_urlopen:
+                rc = agent_mod.run_agent(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(decisions_srv.requests), 1)
+            d_req = decisions_srv.requests[0]
+            self.assertEqual(d_req["headers"]["x-goog-api-key"], "gem_live_key")
+            self.assertEqual(d_req["body"]["model"], "gemini-decision-2")
+            img_blocks = [b for b in d_req["body"]["input"] if b.get("type") == "image"]
+            self.assertEqual(img_blocks[0]["resolution"], "high")
+            # tls_context was forwarded to urllib.request.urlopen when rsa2048=True
+            self.assertTrue(any(c.kwargs.get("context") is not None for c in mock_urlopen.call_args_list))
+
+            # Verify no-box instruction and tool schema trimming on Interactions request
+            req1 = gemini_backend.interaction_requests[0]
+            self.assertIs(req1["tools"][0]["enable_prompt_injection_detection"], True)
+            self.assertIn(SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION, req1["system_instruction"])
+            tool_by_name = {tl["name"]: tl for tl in req1["tools"] if tl.get("type") == "function"}
+            self.assertNotIn("locate_box", tool_by_name["wait_until"]["parameters"]["properties"])
+
+            # Verify System One token usage is logged in trace.jsonl and omitted from model result
+            with open(os.path.join(args.log_dir, "trace.jsonl"), "r", encoding="utf-8") as tf:
+                trace_rows = [json.loads(line) for line in tf if line.strip()]
+            s1_action_res = trace_rows[0]["actions"][0]["result"]
+            self.assertEqual(s1_action_res["metrics"]["s1_input_tokens"], 310)
+            self.assertEqual(s1_action_res["metrics"]["s1_text_input_tokens"], 52)
+            self.assertEqual(s1_action_res["metrics"]["s1_image_input_tokens"], 258)
+            self.assertEqual(s1_action_res["metrics"]["s1_output_tokens"], 0)
+            self.assertEqual(s1_action_res["metrics"]["s1_total_tokens"], 310)
+            fres_gem = gemini_backend.interaction_requests[1]["input"][0]
+            fres_payload = json.loads(fres_gem["result"][0]["text"])
+            self.assertNotIn("metrics", fres_payload)
+
+            # Verify missing typesafe.key with system_one=True under auto hints --system-one-provider gemini
+            args.system_one_provider = "auto"
+            args.system_one_url = None
+            args.system_one_image_resolution = "default"
+            args.system_one = True
+            with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": ""}, clear=False):
+                with self.assertRaises(FileNotFoundError) as fnf_ctx:
+                    agent_mod.run_agent(args)
+            self.assertIn("--system-one-provider gemini", str(fnf_ctx.exception))
+
+            # Verify TypeSafe client does NOT receive Gemini's rsa2048 tls_context, and --no-prompt-injection-detection is honored
+            with open(missing_ts_key, "w", encoding="utf-8") as f:
+                f.write("ts_live_key\n")
+            args.system_one_url = decisions_srv.base_url
+            args.no_prompt_injection_detection = True
+            stdout_buf = io.StringIO()
+            with mock.patch("vnc_agent.interactions.INTERACTIONS_URL", f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions"), \
+                 mock.patch("vnc_agent.runner.InteractionsClient", side_effect=lambda **kw: agent_mod.InteractionsClient(base_url=f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions", **kw)), \
+                 mock.patch("vnc_agent.runner.SystemOneClient", wraps=SystemOneClient) as mock_s1_cls, \
+                 contextlib.redirect_stdout(stdout_buf):
+                rc_ts = agent_mod.run_agent(args)
+            self.assertEqual(rc_ts, 0)
+            self.assertIsNone(mock_s1_cls.call_args.kwargs["tls_context"])
+            self.assertIs(gemini_backend.interaction_requests[-1]["tools"][0]["enable_prompt_injection_detection"], False)
+            self.assertIn("prompt_injection_detection=off", stdout_buf.getvalue())
+        finally:
+            stop_event.set()
+            t.join(timeout=2.0)
+            gemini_srv.shutdown()
+            gemini_srv.server_close()
+            decisions_srv.stop()
+
+    def test_deduplicated_s1_screenshot_and_settled_stalled_ui(self) -> None:
+        sock_path = os.path.join(self.tmp, "agent_opt.sock")
+        frame_a = make_rgb_frame(640, 480, bg=(235, 235, 235), frame_seq=1)
+        frame_b = make_rgb_frame(640, 480, bg=(210, 220, 230), rects=[(40, 40, 200, 200, (30, 90, 180))], frame_seq=2)
+        frame_a_png = encode_rgb24_png(frame_a.width, frame_a.height, frame_a.rgb_bytes)
+        frame_b_png = encode_rgb24_png(frame_b.width, frame_b.height, frame_b.rgb_bytes)
+        state = {
+            "seq": 1,
+            "dmg": 1,
+            "advance_after_click": True,
+            "polls_until_change": 0,
+            "advance_on_refresh": True,
+            "distinct_frame_on_refresh": False,
+            "refresh_fail": False,
+            "refresh_count": 0,
+            "frame_toggle": 0,
+        }
+        stop_event = threading.Event()
+
+        def sock_server() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(4)
+            srv.settimeout(0.2)
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    while not stop_event.is_set():
+                        try:
+                            hdr_len_b = conn.recv(8)
+                        except OSError:
+                            break
+                        if len(hdr_len_b) < 8:
+                            break
+                        hlen, plen = struct.unpack("!II", hdr_len_b)
+                        hraw = conn.recv(hlen)
+                        if plen:
+                            conn.recv(plen)
+                        req = json.loads(hraw.decode("utf-8"))
+                        cmd = req.get("cmd")
+                        if cmd == "POINTER_EVENT":
+                            if state["advance_after_click"] and req.get("button_mask", 0) != 0:
+                                state["polls_until_change"] = 2
+                            rb = json.dumps({"id": req["id"], "ok": True}).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), 0) + rb)
+                        elif cmd == "GET_STATUS":
+                            if state["polls_until_change"] > 0:
+                                state["polls_until_change"] -= 1
+                                if state["polls_until_change"] == 0:
+                                    state["seq"] += 1
+                                    state["dmg"] += 5
+                            rh = {
+                                "id": req["id"], "ok": True, "connected": True, "ready": True,
+                                "width": frame_a.width, "height": frame_a.height, "desktop_name": "stub",
+                                "frame_seq": state["seq"], "damage_count": state["dmg"],
+                                "resize_count": 0, "updating": False, "has_clipboard": False,
+                            }
+                            rb = json.dumps(rh).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), 0) + rb)
+                        elif cmd == "REQUEST_REFRESH":
+                            if state["refresh_fail"]:
+                                rb = json.dumps({"id": req["id"], "ok": False, "error": "refresh_failed"}).encode("utf-8")
+                            else:
+                                state["refresh_count"] += 1
+                                if state["advance_on_refresh"]:
+                                    state["seq"] += 1
+                                    state["dmg"] += 10
+                                if state["distinct_frame_on_refresh"]:
+                                    state["frame_toggle"] ^= 1
+                                rb = json.dumps({"id": req["id"], "ok": True}).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), 0) + rb)
+                        elif cmd == "GET_FRAME":
+                            active_frame = frame_b if (state["distinct_frame_on_refresh"] and state["frame_toggle"]) else frame_a
+                            rh = {
+                                "id": req["id"], "ok": True, "changed": True,
+                                "width": active_frame.width, "height": active_frame.height, "frame_seq": state["seq"],
+                            }
+                            rb = json.dumps(rh).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), len(active_frame.rgb_bytes)) + rb + active_frame.rgb_bytes)
+                        else:
+                            rb = json.dumps({"id": req["id"], "ok": True}).encode("utf-8")
+                            conn.sendall(struct.pack("!II", len(rb), 0) + rb)
+            srv.close()
+
+        t = threading.Thread(target=sock_server, daemon=True)
+        t.start()
+
+        gemini_backend = MockGeminiBackend()
+        gemini_srv = start_mock_gemini_server(gemini_backend)
+        decisions_srv = MockTypeSafeServer(
+            lambda req, hdrs, parts: (
+                200,
+                {"answers": {"condition": {"type": "noul", "noul": 0.996, "confidence": 0.996}}},
+            )
+        )
+        gemini_key = os.path.join(self.tmp, "gemini_opt.key")
+        with open(gemini_key, "w", encoding="utf-8") as f:
+            f.write("gem_live_key\n")
+        missing_ts_key = os.path.join(self.tmp, "missing_ts_opt.key")
+
+        def make_args(log_name: str, no_s1: bool) -> argparse.Namespace:
+            return argparse.Namespace(
+                prompt="Test optimization",
+                socket=sock_path,
+                vnc_host="localhost:5900",
+                vncviewer_bin="vncviewer",
+                legacy_clipboard_encoding=None,
+                api_key_file=gemini_key,
+                rsa2048=False,
+                model="gemini-4-hydrogen",
+                max_turns=5,
+                log_dir=os.path.join(self.tmp, log_name),
+                workspace=os.path.join(self.tmp, f"ws_{log_name}"),
+                assistant_model="gemini-3.8-flash",
+                assistant_thinking_level="default",
+                assistant_max_turns=4,
+                no_assistant=True,
+                no_web_search=True,
+                file_search_store=None,
+                thinking_level="low",
+                recovery_thinking_level="high",
+                exclude_actions=None,
+                no_custom_tools=False,
+                auto_confirm=False,
+                strict_safety=False,
+                no_prompt_injection_detection=False,
+                windowed=False,
+                collaborate=False,
+                one_shot=True,
+                action_delay=0.0,
+                ftp=False,
+                no_ftp=True,
+                ftp_url=None,
+                ftp_port=0,
+                ftp_bind_address="127.0.0.1",
+                ftp_username="",
+                ftp_password="",
+                ftp_protocol="Auto",
+                ftp_timeout=10.0,
+                typesafe_key_file=missing_ts_key,
+                system_one_provider="gemini",
+                system_one_model=None,
+                system_one_url=decisions_srv.decisions_url,
+                system_one_image_resolution="default",
+                system_one=not no_s1,
+                no_system_one=no_s1,
+            )
+
+        try:
+            # 1) Batch [click, wait_until]: only 1 full-screen image attached (both when refresh triggers and when skipped)
+            for case_name, s1_elapsed_val in (("refresh_swap", 10), ("skip_capture", 600)):
+                state["refresh_count"] = 0
+                state["distinct_frame_on_refresh"] = True
+                state["frame_toggle"] = 0
+                state["advance_after_click"] = True
+                state["advance_on_refresh"] = True
+                state["polls_until_change"] = 0
+                gemini_backend.interaction_requests.clear()
+                turn_idx = {"n": 0}
+
+                def _script_s1(req_body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+                    turn_idx["n"] += 1
+                    if turn_idx["n"] == 1:
+                        return 200, {
+                            "id": f"int_{case_name}_1",
+                            "status": "requires_action",
+                            "outputs": [
+                                {"type": "function_call", "id": "c_clk", "name": "click", "arguments": {"x": 100, "y": 100}},
+                                {
+                                    "type": "function_call",
+                                    "id": "c_wait",
+                                    "name": "wait_until",
+                                    "arguments": {
+                                        "condition": {"type": "noul", "instructions": "Ready?"},
+                                        "settle_delay_ms": 0,
+                                    },
+                                },
+                            ],
+                        }
+                    return 200, {
+                        "id": f"int_{case_name}_2",
+                        "status": "completed",
+                        "outputs": [{"type": "text", "text": "Done"}],
+                    }
+
+                gemini_backend.scripted_handler = _script_s1
+                args = make_args(f"logs_{case_name}", no_s1=False)
+                orig_wait = SystemOneHostEngine.run_wait_until
+
+                def _wrapped_wait(self_eng: SystemOneHostEngine, w_args: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+                    out = orig_wait(self_eng, w_args, **kw)
+                    if s1_elapsed_val is not None:
+                        out["metrics"]["elapsed_ms"] = s1_elapsed_val
+                    return out
+
+                with mock.patch("vnc_agent.interactions.INTERACTIONS_URL", f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions"), \
+                     mock.patch("vnc_agent.runner.InteractionsClient", side_effect=lambda **kw: agent_mod.InteractionsClient(base_url=f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions", **kw)), \
+                     mock.patch.object(SystemOneHostEngine, "run_wait_until", _wrapped_wait):
+                    rc = agent_mod.run_agent(args)
+                self.assertEqual(rc, 0)
+                self.assertEqual(state["refresh_count"], 1, case_name)
+                fres_list = gemini_backend.interaction_requests[1]["input"]
+                all_imgs = [b for fr in fres_list for b in fr["result"] if b.get("type") == "image"]
+                self.assertEqual(len(all_imgs), 1, case_name)
+                self.assertEqual(base64.b64decode(all_imgs[0]["data"]), frame_b_png, case_name)
+                self.assertEqual([b.get("type") for b in fres_list[0]["result"]], ["text"])
+                self.assertEqual([b.get("type") for b in fres_list[1]["result"]], ["text", "image"])
+                self.assertEqual(json.loads(fres_list[0]["result"][0]["text"]), {"status": "ok"})
+                turn1_path = os.path.join(args.log_dir, "turn_01.png")
+                self.assertTrue(os.path.exists(turn1_path), case_name)
+                with open(turn1_path, "rb") as tf:
+                    self.assertEqual(tf.read(), frame_b_png, case_name)
+                self.assertTrue(os.path.exists(os.path.join(args.log_dir, "final.png")), case_name)
+
+            # 1b) S1-only handoff refresh gating: wait_only skips refresh, batch_apply mutated refreshes, batch_apply noop skips
+            for s1_case, tool_name, tool_args, steps_val, expect_refresh in (
+                ("wait_only_no_refresh", "wait_until", {"condition": {"type": "noul", "instructions": "Ready?"}, "settle_delay_ms": 0}, 0, False),
+                ("batch_apply_mutated_refresh", "batch_apply", {"target_description": "slots"}, 1, True),
+                ("batch_apply_noop_no_refresh", "batch_apply", {"target_description": "slots"}, 0, False),
+            ):
+                state["refresh_count"] = 0
+                state["distinct_frame_on_refresh"] = True
+                state["frame_toggle"] = 0
+                state["advance_after_click"] = True
+                state["advance_on_refresh"] = True
+                state["polls_until_change"] = 0
+                gemini_backend.interaction_requests.clear()
+                turn_idx = {"n": 0}
+
+                def _script_s1_only(req_body: Dict[str, Any], _tn: str = tool_name, _ta: Dict[str, Any] = tool_args, _cn: str = s1_case) -> Tuple[int, Dict[str, Any]]:
+                    turn_idx["n"] += 1
+                    if turn_idx["n"] == 1:
+                        return 200, {
+                            "id": f"int_{_cn}_1",
+                            "status": "requires_action",
+                            "outputs": [
+                                {"type": "function_call", "id": "c_s1", "name": _tn, "arguments": dict(_ta)},
+                            ],
+                        }
+                    return 200, {
+                        "id": f"int_{_cn}_2",
+                        "status": "completed",
+                        "outputs": [{"type": "text", "text": "Done"}],
+                    }
+
+                gemini_backend.scripted_handler = _script_s1_only
+                args = make_args(f"logs_{s1_case}", no_s1=False)
+                orig_wait = SystemOneHostEngine.run_wait_until
+
+                def _wrapped_wait_only(self_eng: SystemOneHostEngine, w_args: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+                    out = orig_wait(self_eng, w_args, **kw)
+                    out["metrics"]["elapsed_ms"] = 600
+                    return out
+
+                def _fake_batch_apply(self_eng: SystemOneHostEngine, b_args: Dict[str, Any], _st: int = steps_val, **kw: Any) -> Dict[str, Any]:
+                    return {
+                        "status": "completed",
+                        "metrics": {"steps_executed": _st, "elapsed_ms": 600, "s1_calls": 1},
+                        "_visual_evidence_images": [
+                            ("transient_match", frame_a_png),
+                            ("final_fullscreen", frame_a_png),
+                        ],
+                    }
+
+                with mock.patch("vnc_agent.interactions.INTERACTIONS_URL", f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions"), \
+                     mock.patch("vnc_agent.runner.InteractionsClient", side_effect=lambda **kw: agent_mod.InteractionsClient(base_url=f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions", **kw)), \
+                     mock.patch.object(SystemOneHostEngine, "run_wait_until", _wrapped_wait_only), \
+                     mock.patch.object(SystemOneHostEngine, "run_batch_apply", _fake_batch_apply):
+                    rc = agent_mod.run_agent(args)
+                self.assertEqual(rc, 0, s1_case)
+                fres_list = gemini_backend.interaction_requests[1]["input"]
+                all_imgs = [b for fr in fres_list for b in fr["result"] if b.get("type") == "image"]
+                turn1_path = os.path.join(args.log_dir, "turn_01.png")
+                if expect_refresh:
+                    self.assertEqual(state["refresh_count"], 1, s1_case)
+                    self.assertEqual(len(all_imgs), 2, s1_case)
+                    self.assertEqual(base64.b64decode(all_imgs[0]["data"]), frame_a_png, s1_case)
+                    self.assertEqual(base64.b64decode(all_imgs[1]["data"]), frame_b_png, s1_case)
+                    with open(turn1_path, "rb") as tf:
+                        self.assertEqual(tf.read(), frame_b_png, s1_case)
+                else:
+                    self.assertEqual(state["refresh_count"], 0, s1_case)
+                    expected_count = 1 if tool_name == "wait_until" else 2
+                    self.assertEqual(len(all_imgs), expected_count, s1_case)
+                    self.assertEqual(base64.b64decode(all_imgs[-1]["data"]), frame_a_png, s1_case)
+
+            # 2) Settled frame_seq + REQUEST_REFRESH interaction with stalled_ui
+            for stall_case, adv_frame, adv_refresh, distinct_refresh, expected_thk, expect_fc_false in (
+                ("settled_changed", True, True, False, "low", False),
+                ("genuinely_stalled_even_with_refresh", False, True, False, "high", True),
+                ("dropped_dirty_rect_recovered_by_refresh", False, True, True, "low", False),
+            ):
+                state["advance_after_click"] = adv_frame
+                state["polls_until_change"] = 0
+                state["advance_on_refresh"] = adv_refresh
+                state["distinct_frame_on_refresh"] = distinct_refresh
+                state["frame_toggle"] = 0
+                gemini_backend.interaction_requests.clear()
+                turn_idx = {"n": 0}
+
+                def _script_stall(req_body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+                    turn_idx["n"] += 1
+                    if turn_idx["n"] in (1, 2):
+                        return 200, {
+                            "id": f"int_{stall_case}_{turn_idx['n']}",
+                            "status": "requires_action",
+                            "outputs": [
+                                {"type": "function_call", "id": f"c_{turn_idx['n']}", "name": "click", "arguments": {"x": 200, "y": 200}},
+                            ],
+                        }
+                    return 200, {
+                        "id": f"int_{stall_case}_3",
+                        "status": "completed",
+                        "outputs": [{"type": "text", "text": "Done"}],
+                    }
+
+                gemini_backend.scripted_handler = _script_stall
+                args = make_args(f"logs_{stall_case}", no_s1=True)
+                with mock.patch("vnc_agent.interactions.INTERACTIONS_URL", f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions"), \
+                     mock.patch("vnc_agent.runner.InteractionsClient", side_effect=lambda **kw: agent_mod.InteractionsClient(base_url=f"http://127.0.0.1:{gemini_srv.server_port}/v1beta/interactions", **kw)):
+                    rc = agent_mod.run_agent(args)
+                self.assertEqual(rc, 0)
+                req3 = gemini_backend.interaction_requests[2]
+                self.assertEqual(req3.get("generation_config", {}).get("thinking_level"), expected_thk, stall_case)
+                fres_txt = json.loads(req3["input"][0]["result"][0]["text"])
+                if expect_fc_false:
+                    self.assertIs(fres_txt.get("frame_changed"), False, stall_case)
+                else:
+                    self.assertEqual(fres_txt, {"status": "ok"}, stall_case)
+                with open(os.path.join(args.log_dir, "trace.jsonl"), "r", encoding="utf-8") as tf:
+                    rows = [json.loads(line) for line in tf if line.strip()]
+                self.assertIs(rows[0]["actions"][0]["result"]["verification"]["frame_changed"], False)
+
+            # 3) Direct refresh_framebuffer failure check & loop_until stall refresh recovery
+            from test_agent_bridge import AgentClient
+
+            with AgentClient(sock_path) as direct_client:
+                direct_ex = VncDesktopExecutor(direct_client)
+                direct_ex.wait_ready(timeout=5.0)
+                state["refresh_fail"] = True
+                self.assertFalse(direct_ex.refresh_framebuffer(timeout=0.2))
+                state["refresh_fail"] = False
+                self.assertTrue(direct_ex.refresh_framebuffer(timeout=0.5))
+
+            f_same = make_rgb_frame(400, 400, bg=(235, 235, 235))
+            f_changed = make_rgb_frame(400, 400, bg=(235, 235, 235), rects=[(20, 20, 380, 380, (10, 120, 220))])
+            loop_exec = FakeFsmExecutor([f_same, f_same, f_changed])
+            refresh_calls = []
+
+            def _fake_refresh(timeout: float = 0.5) -> bool:
+                refresh_calls.append(timeout)
+                return True
+
+            loop_exec.refresh_framebuffer = _fake_refresh  # type: ignore[attr-defined]
+            clock_l = FakeClock()
+
+            def _loop_resp(idx: int, state_obj: Dict[str, Any], questions: Dict[str, Any], assets: Any) -> Dict[str, Any]:
+                return {"stop": {"type": "noul", "noul": 0.995 if idx >= 1 else 0.05, "confidence": 0.995}}
+
+            loop_eng = SystemOneHostEngine(
+                loop_exec,
+                ScriptedSystemOneClient(_loop_resp),
+                sleep_fn=clock_l.sleep,
+                monotonic_fn=clock_l.monotonic,
+            )
+            res_loop_ref = loop_eng.run_loop_until({
+                "stop_predicate": {"type": "noul", "instructions": "Updated?"},
+                "step_action": {"type": "click", "x": 100, "y": 100},
+                "max_stalls": 1,
+                "max_steps": 3,
+                "settle_delay_ms": 0,
+            })
+            self.assertEqual(res_loop_ref["status"], "matched")
+            self.assertIsNone(res_loop_ref["breaker_code"])
+            self.assertEqual(len(refresh_calls), 1)
+        finally:
+            stop_event.set()
+            t.join(timeout=2.0)
+            gemini_srv.shutdown()
+            gemini_srv.server_close()
+            decisions_srv.stop()
 
 
 if __name__ == "__main__":
