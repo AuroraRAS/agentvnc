@@ -172,8 +172,11 @@ Key agent flags:
 * ``--ftp`` / ``--no-ftp`` / ``--ftp-url <url>`` - Control direct remote file
   I/O tools (``file_list``, ``file_stat``, ``file_read``, ``file_write``,
   ``file_mkdir``, ``file_delete``, ``file_rename``) backed by ``-FtpServer``.
-  Pass ``--ftp`` to require FTP file tools to be available, or ``--no-ftp`` to
-  disable them.
+  Pass ``--ftp`` to request file tools or ``--no-ftp`` to disable them.
+  If the bridge probe fails, the session continues without file tools.
+  In collaborative mode, restart the FTP server from the viewer menu and
+  send another instruction. The agent checks the bridge before each new
+  instruction and uses the current port unless you supplied ``--ftp-url``.
 * ``--no-custom-tools`` - Disable custom function tools and the Research
   Assistant.  Use ``--ftp`` or ``--system-one`` to enable their respective
   tools explicitly.
