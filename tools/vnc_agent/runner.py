@@ -111,6 +111,58 @@ def parse_excluded_actions(
     return excluded
 
 
+def _probe_ftp_bridge(args: argparse.Namespace, ftp_url: str) -> Optional[VncFtpClient]:
+    ftp_host, ftp_port_num, url_user, url_pass = parse_ftp_url(ftp_url)
+    ftp_user = args.ftp_username if args.ftp_username else (url_user or "")
+    ftp_pass = args.ftp_password if args.ftp_password else (url_pass or "")
+    ftp_client = VncFtpClient(
+        host=ftp_host,
+        port=ftp_port_num,
+        username=ftp_user,
+        password=ftp_pass,
+        timeout=args.ftp_timeout,
+    )
+    probe_deadline = time.monotonic() + 2.0
+    probe_res: Optional[Dict[str, Any]] = None
+    last_probe_err: Optional[Exception] = None
+    while True:
+        try:
+            probe_res = ftp_client.probe()
+            break
+        except Exception as exc:
+            last_probe_err = exc
+            ftp_client._reset()
+            if time.monotonic() >= probe_deadline:
+                break
+            time.sleep(0.15)
+
+    if probe_res and probe_res.get("supported"):
+        return ftp_client
+
+    ftp_client.close()
+    if probe_res is None:
+        print(f"  [WARN] FTP probe failed at {redact_ftp_url(ftp_url)} ({last_probe_err}). "
+              "Continuing without direct file tools.")
+    else:
+        print("[INFO] Remote VNC server does not support RFB file transfer. "
+              "Continuing without direct file tools.")
+    return None
+
+
+def _refresh_ftp_bridge(args, executor, previous_url, client):
+    url = args.ftp_url
+    if not url:
+        status = executor.get_status()
+        if status.get("ftp_running"):
+            url = status.get("ftp_url")
+    if client is not None:
+        if url == previous_url:
+            return url, client
+        client.close()
+    executor.ftp_client = _probe_ftp_bridge(args, url) if url else None
+    return url, executor.ftp_client
+
+
 def build_tools_config(
     strict_safety: bool,
     excluded_actions: List[str],
@@ -574,10 +626,9 @@ def run_agent(args: argparse.Namespace) -> int:
                 f"({status.get('desktop_name', '')})"
             )
 
-            ftp_active = False
-            ftp_display_url = ""
+            ftp_url: Optional[str] = None
             if not args.no_ftp:
-                ftp_url: Optional[str] = args.ftp_url
+                ftp_url = args.ftp_url
                 if not ftp_url:
                     if status.get("ftp_running") and status.get("ftp_url"):
                         ftp_url = str(status["ftp_url"])
@@ -604,63 +655,14 @@ def run_agent(args: argparse.Namespace) -> int:
                                 break
                             time.sleep(0.1)
 
-                    ftp_host, ftp_port_num, url_user, url_pass = parse_ftp_url(ftp_url)
-                    ftp_user = args.ftp_username if args.ftp_username else (url_user or "")
-                    ftp_pass = args.ftp_password if args.ftp_password else (url_pass or "")
-                    ftp_client = VncFtpClient(
-                        host=ftp_host,
-                        port=ftp_port_num,
-                        username=ftp_user,
-                        password=ftp_pass,
-                        timeout=args.ftp_timeout,
-                    )
-                    probe_deadline = time.monotonic() + 2.0
-                    probe_res: Optional[Dict[str, Any]] = None
-                    last_probe_err: Optional[Exception] = None
-                    while True:
-                        try:
-                            probe_res = ftp_client.probe()
-                            break
-                        except Exception as exc:
-                            last_probe_err = exc
-                            ftp_client._reset()
-                            if time.monotonic() >= probe_deadline:
-                                break
-                            time.sleep(0.15)
-
-                    if probe_res is None:
-                        ftp_client.close()
-                        ftp_client = None
-                        if args.ftp:
-                            raise RuntimeError(
-                                f"Failed to probe FTP bridge at {redact_ftp_url(ftp_url)}: {last_probe_err}"
-                            )
-                        print(f"  [WARN] FTP bridge probe failed ({last_probe_err}); direct file tools disabled.")
-                    elif probe_res.get("supported"):
-                        ftp_active = True
-                        ftp_display_url = redact_ftp_url(ftp_url)
-                        executor.ftp_client = ftp_client
-                    else:
-                        ftp_client.close()
-                        ftp_client = None
-                        if args.ftp:
-                            raise RuntimeError(
-                                "Direct FTP file tools requested (--ftp), but the remote "
-                                "VNC server does not support RFB file transfer."
-                            )
-                        print(
-                            "[INFO] Remote VNC server does not support RFB file transfer; "
-                            "direct file tools disabled."
-                        )
+                    ftp_client = _probe_ftp_bridge(args, ftp_url)
+                    executor.ftp_client = ftp_client
                 elif args.ftp:
-                    raise RuntimeError(
-                        "Direct FTP file tools requested (--ftp) but no FTP bridge was detected "
-                        "(pass --ftp-url or connect to a vncviewer running with -FtpServer)."
-                    )
+                    print("  [WARN] No FTP bridge detected. Continuing without direct file tools.")
 
-            enable_file_tools = ftp_active and (enable_custom_tools or bool(args.ftp))
+            ftp_active = ftp_client is not None
+            ftp_display_url = redact_ftp_url(ftp_url) if ftp_active else ""
             enable_workspace_tools = enable_custom_tools
-            enable_remote_transfer_tools = ftp_active and enable_workspace_tools
             enable_coord_tools = assistant_enabled
 
             no_s1 = bool(getattr(args, "no_system_one", False))
@@ -702,36 +704,43 @@ def run_agent(args: argparse.Namespace) -> int:
             enable_system_one_tools = system_one_engine is not None
             system_one_supports_box = bool(system_one_engine is not None and system_one_engine.supports_box)
 
-            instruction_parts = [SYSTEM_INSTRUCTION]
-            if environment in ENVIRONMENT_SYSTEM_INSTRUCTIONS:
-                instruction_parts.append(ENVIRONMENT_SYSTEM_INSTRUCTIONS[environment])
-            if enable_file_tools:
-                instruction_parts.append(FTP_SYSTEM_INSTRUCTION)
-            if enable_workspace_tools:
-                instruction_parts.append(WORKSPACE_SYSTEM_INSTRUCTION)
-            if enable_coord_tools:
-                instruction_parts.append(COORDINATION_SYSTEM_INSTRUCTION)
-            if enable_system_one_tools:
-                instruction_parts.append(SYSTEM_ONE_SYSTEM_INSTRUCTION)
-                if not system_one_supports_box:
-                    instruction_parts.append(SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION)
-            system_instruction = "\n".join(instruction_parts)
-
             enable_prompt_injection_detection = not bool(getattr(args, "no_prompt_injection_detection", False))
-            tools = build_tools_config(
-                strict_safety=bool(args.strict_safety),
-                excluded_actions=excluded_actions,
-                enable_custom_tools=enable_custom_tools,
-                enable_file_tools=enable_file_tools,
-                enable_workspace_tools=enable_workspace_tools,
-                enable_remote_transfer_tools=enable_remote_transfer_tools,
-                enable_coord_tools=enable_coord_tools,
-                enable_system_one_tools=enable_system_one_tools,
-                system_one_supports_box=system_one_supports_box,
-                environment=environment,
-                enable_prompt_injection_detection=enable_prompt_injection_detection,
-            )
 
+            file_tools_requested = enable_custom_tools or args.ftp
+
+            def model_config(ftp_active: bool):
+                enable_file_tools = ftp_active and file_tools_requested
+                instruction_parts = [SYSTEM_INSTRUCTION]
+                if environment in ENVIRONMENT_SYSTEM_INSTRUCTIONS:
+                    instruction_parts.append(ENVIRONMENT_SYSTEM_INSTRUCTIONS[environment])
+                if enable_file_tools:
+                    instruction_parts.append(FTP_SYSTEM_INSTRUCTION)
+                if enable_workspace_tools:
+                    instruction_parts.append(WORKSPACE_SYSTEM_INSTRUCTION)
+                if enable_coord_tools:
+                    instruction_parts.append(COORDINATION_SYSTEM_INSTRUCTION)
+                if enable_system_one_tools:
+                    instruction_parts.append(SYSTEM_ONE_SYSTEM_INSTRUCTION)
+                    if not system_one_supports_box:
+                        instruction_parts.append(SYSTEM_ONE_NO_BOX_SYSTEM_INSTRUCTION)
+                system_instruction = "\n".join(instruction_parts)
+
+                tools = build_tools_config(
+                    strict_safety=bool(args.strict_safety),
+                    excluded_actions=excluded_actions,
+                    enable_custom_tools=enable_custom_tools,
+                    enable_file_tools=enable_file_tools,
+                    enable_workspace_tools=enable_workspace_tools,
+                    enable_remote_transfer_tools=ftp_active and enable_workspace_tools,
+                    enable_coord_tools=enable_coord_tools,
+                    enable_system_one_tools=enable_system_one_tools,
+                    system_one_supports_box=system_one_supports_box,
+                    environment=environment,
+                    enable_prompt_injection_detection=enable_prompt_injection_detection,
+                )
+                return tools, system_instruction
+
+            tools, system_instruction = model_config(ftp_active)
             llm = InteractionsClient(
                 api_key=api_key,
                 tls_context=tls_context,
@@ -756,7 +765,7 @@ def run_agent(args: argparse.Namespace) -> int:
             print(
                 f"Session config: model={args.model} | environment={environment} | thinking={raw_base_thinking} "
                 f"(recovery={raw_rec_thinking}) | custom_tools={'on' if enable_custom_tools else 'off'} "
-                f"| file_tools={'on' if enable_file_tools else 'off'} | ftp={ftp_banner} "
+                f"| file_tools={'on' if ftp_active and file_tools_requested else 'off'} | ftp={ftp_banner} "
                 f"| workspace={workspace.root} | assistant={asst_banner} | system_one={s1_banner} "
                 f"| excluded={tools[0].get('excluded_predefined_functions', 'none')} "
                 f"| prompt_injection_detection={'on' if enable_prompt_injection_detection else 'off'} "
@@ -888,6 +897,15 @@ def run_agent(args: argparse.Namespace) -> int:
                         current_prompt = format_collab_prompt(next_text, human_delta)
                     else:
                         raise ValueError("--prompt must not be empty in non-collaborative mode")
+
+                # The operator can restart FTP on a different auto-assigned port
+                # while the agent waits for the next instruction.
+                if not args.no_ftp and (task_index or not (args.prompt or "").strip()):
+                    ftp_url, ftp_client = _refresh_ftp_bridge(args, executor, ftp_url, ftp_client)
+                    if ftp_active != (ftp_client is not None):
+                        ftp_active = ftp_client is not None
+                        llm.tools, llm.system_instruction = model_config(ftp_active)
+                        print(f"  [INFO] FTP bridge {'active' if ftp_active else 'inactive'}.")
 
                 task_index += 1
                 task_start_mono = time.monotonic()
@@ -1820,7 +1838,7 @@ def main() -> int:
     parser.add_argument(
         "--ftp",
         action="store_true",
-        help="Require and enable direct remote file I/O tools via TigerVNC -FtpServer",
+        help="Request direct remote file I/O tools via TigerVNC -FtpServer when available",
     )
     parser.add_argument(
         "--no-ftp",
