@@ -472,6 +472,7 @@ def run_agent(args: argparse.Namespace) -> int:
     ftp_client: Optional[VncFtpClient] = None
     spawned_ftp = False
     socket_path = args.socket
+    listen_port = getattr(args, "vnc_listen", None)
     collaborate_mode = bool(args.collaborate)
 
     windowed = bool(args.windowed or args.collaborate)
@@ -529,12 +530,18 @@ def run_agent(args: argparse.Namespace) -> int:
                     if args.ftp_password:
                         cmd.extend(["-FtpPassword", args.ftp_password])
                     spawned_ftp = True
-            cmd.append(args.vnc_host)
+            if listen_port is not None:
+                cmd.extend(["-listen", str(listen_port)])
+                target = f"listening on port {listen_port}"
+            else:
+                cmd.append(args.vnc_host)
+                target = f"-> {args.vnc_host}"
             mode_label = "collaborative windowed" if args.collaborate else ("windowed" if windowed else "headless")
-            print(f"Starting {mode_label} vncviewer -> {args.vnc_host} (socket={socket_path})")
+            print(f"Starting {mode_label} vncviewer {target} (socket={socket_path})")
             viewer_proc = subprocess.Popen(cmd, env=env, stdout=viewer_log, stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
+            # In listen mode the viewer creates AgentSocket after accepting a server.
+            while listen_port is not None or time.monotonic() < deadline:
                 if os.path.exists(socket_path):
                     break
                 if viewer_proc.poll() is not None:
@@ -556,8 +563,12 @@ def run_agent(args: argparse.Namespace) -> int:
                 legacy_clipboard_encoding=getattr(args, "legacy_clipboard_encoding", None),
             )
             status = executor.wait_ready(timeout=15.0)
-            sandboxed = is_sandboxed_local_target(args.vnc_host, args.socket)
-            endpoint_desc = f"socket={args.socket}" if args.socket else f"host={args.vnc_host}"
+            if listen_port is not None:
+                sandboxed = False
+                endpoint_desc = f"listen={listen_port}"
+            else:
+                sandboxed = is_sandboxed_local_target(args.vnc_host, args.socket)
+                endpoint_desc = f"socket={args.socket}" if args.socket else f"host={args.vnc_host}"
             print(
                 f"Connected to VNC desktop: {status['width']}x{status['height']} "
                 f"({status.get('desktop_name', '')})"
@@ -1671,7 +1682,12 @@ def main() -> int:
         default=None,
         help="Existing vncviewer -AgentSocket Unix domain socket path (if omitted, spawns headless vncviewer)",
     )
-    parser.add_argument("--vnc-host", default="localhost:5900", help="Target VNC server host:port")
+    connection = parser.add_mutually_exclusive_group()
+    connection.add_argument("--vnc-host", default="localhost:5900", help="Target VNC server host:port")
+    connection.add_argument(
+        "--vnc-listen", nargs="?", type=int, const=5500, metavar="PORT",
+        help="Listen for a reverse VNC connection on all interfaces (default port 5500)",
+    )
     parser.add_argument(
         "--environment",
         choices=PREDEFINED_FUNCTIONS_BY_ENVIRONMENT,
@@ -1893,6 +1909,11 @@ def main() -> int:
         help="Disable System One host tools even if a provider key is present",
     )
     args = parser.parse_args()
+    if args.vnc_listen is not None:
+        if args.socket:
+            parser.error("--vnc-listen cannot be used with --socket")
+        if not 1 <= args.vnc_listen <= 65535:
+            parser.error("--vnc-listen port must be between 1 and 65535")
     if args.prompt is None:
         if args.environment == DEFAULT_COMPUTER_USE_ENVIRONMENT:
             args.prompt = (
