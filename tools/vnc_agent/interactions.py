@@ -6,6 +6,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Optional
 
 from .constants import INTERACTIONS_API_REVISION, INTERACTIONS_URL
@@ -95,6 +96,36 @@ class InteractionsApiError(RuntimeError):
         return has_tool_kw and has_combo_kw
 
 
+def screen_history(
+    history: List[Dict[str, Any]], payload: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Replay Interactions steps, preserving call IDs and thought signatures."""
+    if payload[0]["type"] == "function_result":
+        steps = payload
+    else:
+        steps = [{"type": "user_input", "content": payload}]
+    # Keep the last observation across text-only calls. Current System One
+    # evidence can include both a detail and a final screen.
+    combined = history + steps
+    seen_image = False
+    for i in reversed(range(len(combined))):
+        step = combined[i]
+        key = {"user_input": "content", "function_result": "result"}.get(step["type"])
+        if not key or not isinstance(step.get(key), list):
+            continue
+        blocks = step[key]
+        images = [j for j, block in enumerate(blocks) if block.get("type") == "image"]
+        if not images:
+            continue
+        if i < len(history):
+            remove = images if seen_image else images[:-1]
+            if remove:
+                kept = [b for j, b in enumerate(blocks) if j not in remove]
+                combined[i] = {**step, key: kept}
+        seen_image = True
+    return combined
+
+
 class InteractionsClient:
     """Thin REST client for Gemini v1beta Interactions API."""
 
@@ -108,7 +139,9 @@ class InteractionsClient:
         base_url: str = INTERACTIONS_URL,
         timeout: float = 90.0,
         tls_context: Optional[ssl.SSLContext] = None,
+        local_screen_history: bool = False,
     ) -> None:
+        self._screen_steps: Optional[List[Dict[str, Any]]] = [] if local_screen_history else None
         self.api_key = api_key
         self.model = model
         self.tools = tools
@@ -133,7 +166,13 @@ class InteractionsClient:
         }
         if active_tools:
             body["tools"] = active_tools
-        if previous_interaction_id:
+        if self._screen_steps is not None:
+            history = self._screen_steps if previous_interaction_id else []
+            pending = screen_history(history, input_payload)
+            body["store"] = False
+            if history:
+                body["input"] = pending
+        elif previous_interaction_id:
             body["previous_interaction_id"] = previous_interaction_id
 
         gen_cfg = dict(self.default_generation_config)
@@ -168,6 +207,17 @@ class InteractionsClient:
                 if status in ("failed", "cancelled", "incomplete"):
                     err = interaction.get("error")
                     raise InteractionsApiError(None, json.dumps(err) if err else f"Interaction {status}")
+                if self._screen_steps is not None:
+                    # Unstored responses can omit the ID. The runner needs a local
+                    # continuation marker for tool results and follow-up turns.
+                    if not interaction.get("id"):
+                        interaction["id"] = f"local-{uuid.uuid4().hex}"
+                    outputs = interaction.get("steps") or interaction.get("outputs") or []
+                    self._screen_steps = pending + [
+                        {"type": "model_output", "content": [step]}
+                        if step.get("type") == "text" else step
+                        for step in outputs
+                    ]
                 return interaction
             except urllib.error.HTTPError as e:
                 try:
