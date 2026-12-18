@@ -1139,14 +1139,18 @@ class SystemOneUnitTests(unittest.TestCase):
             self.assertEqual(req2.get("generation_config", {}).get("thinking_level"), "low")
             req3 = gemini_backend.interaction_requests[2]
             self.assertEqual(req3.get("generation_config", {}).get("thinking_level"), "high")
-            fres = req2["input"][0]
+            self.assertNotIn("previous_interaction_id", req2)
+            self.assertFalse(req2["store"])
+            self.assertEqual(req2["input"][0]["type"], "user_input")
+            self.assertEqual([b["type"] for b in req2["input"][0]["content"]], ["text"])
+            fres = next(step for step in req2["input"] if step["type"] == "function_result")
             self.assertEqual(fres["name"], "wait_until")
             img_blocks = [b for b in fres["result"] if b.get("type") == "image"]
             self.assertEqual(len(img_blocks), 2)
             txt_payload = json.loads(fres["result"][0]["text"])
             self.assertEqual(txt_payload["breaker_code"], CB_AMBIGUITY)
             self.assertNotIn("_visual_evidence_images", txt_payload)
-            skipped = json.loads(req2["input"][1]["result"][0]["text"])
+            skipped = json.loads(req2["input"][-1]["result"][0]["text"])
             self.assertEqual(skipped["status"], "skipped_pending_visual_verification")
         finally:
             stop_event.set()
@@ -1657,7 +1661,7 @@ class SystemOneUnitTests(unittest.TestCase):
             self.assertEqual(s1_action_res["metrics"]["s1_image_input_tokens"], 258)
             self.assertEqual(s1_action_res["metrics"]["s1_output_tokens"], 0)
             self.assertEqual(s1_action_res["metrics"]["s1_total_tokens"], 310)
-            fres_gem = gemini_backend.interaction_requests[1]["input"][0]
+            fres_gem = gemini_backend.interaction_requests[1]["input"][-1]
             fres_payload = json.loads(fres_gem["result"][0]["text"])
             self.assertNotIn("metrics", fres_payload)
 
@@ -1899,7 +1903,8 @@ class SystemOneUnitTests(unittest.TestCase):
                     rc = agent_mod.run_agent(args)
                 self.assertEqual(rc, 0)
                 self.assertEqual(state["refresh_count"], 1, case_name)
-                fres_list = gemini_backend.interaction_requests[1]["input"]
+                fres_list = [step for step in gemini_backend.interaction_requests[1]["input"]
+                             if step["type"] == "function_result"]
                 all_imgs = [b for fr in fres_list for b in fr["result"] if b.get("type") == "image"]
                 self.assertEqual(len(all_imgs), 1, case_name)
                 self.assertEqual(base64.b64decode(all_imgs[0]["data"]), frame_b_png, case_name)
@@ -1968,7 +1973,8 @@ class SystemOneUnitTests(unittest.TestCase):
                      mock.patch.object(SystemOneHostEngine, "run_batch_apply", _fake_batch_apply):
                     rc = agent_mod.run_agent(args)
                 self.assertEqual(rc, 0, s1_case)
-                fres_list = gemini_backend.interaction_requests[1]["input"]
+                fres_list = [step for step in gemini_backend.interaction_requests[1]["input"]
+                             if step["type"] == "function_result"]
                 all_imgs = [b for fr in fres_list for b in fr["result"] if b.get("type") == "image"]
                 turn1_path = os.path.join(args.log_dir, "turn_01.png")
                 if expect_refresh:
@@ -2022,7 +2028,7 @@ class SystemOneUnitTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 req3 = gemini_backend.interaction_requests[2]
                 self.assertEqual(req3.get("generation_config", {}).get("thinking_level"), expected_thk, stall_case)
-                fres_txt = json.loads(req3["input"][0]["result"][0]["text"])
+                fres_txt = json.loads(req3["input"][-1]["result"][0]["text"])
                 if expect_fc_false:
                     self.assertIs(fres_txt.get("frame_changed"), False, stall_case)
                 else:

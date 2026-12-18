@@ -1122,7 +1122,7 @@ class ReconcileUiStateTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             req2 = gemini_backend.interaction_requests[1]
             self.assertEqual(req2.get("generation_config", {}).get("thinking_level"), "low")
-            fres = req2["input"][0]
+            fres = next(step for step in req2["input"] if step["type"] == "function_result")
             self.assertEqual(fres["name"], "reconcile_ui_state")
             img_blocks = [b for b in fres["result"] if b.get("type") == "image"]
             self.assertEqual(len(img_blocks), 2)

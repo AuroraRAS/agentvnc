@@ -54,6 +54,7 @@ from .constants import (
     WORKSPACE_FUNCTION_DECLARATIONS,
     WORKSPACE_SYSTEM_INSTRUCTION,
 )
+from .frames import screen_update
 from .coordination import WorkspaceCoordinator
 from .executor import (
     AgentPausedError,
@@ -742,6 +743,7 @@ def run_agent(args: argparse.Namespace) -> int:
 
             tools, system_instruction = model_config(ftp_active)
             llm = InteractionsClient(
+                local_screen_history=True,
                 api_key=api_key,
                 tls_context=tls_context,
                 model=args.model,
@@ -1410,6 +1412,7 @@ def run_agent(args: argparse.Namespace) -> int:
                     post_png: Optional[bytes] = None
                     was_refreshed = False
                     pre_refresh_status: Any = None
+                    crop_note = None
                     if need_capture:
                         settle_s = (
                             max(0.0, (450 - s1_elapsed_ms) / 1000.0)
@@ -1441,7 +1444,11 @@ def run_agent(args: argparse.Namespace) -> int:
                             ]
                             post_b64: Optional[str] = None
                         else:
-                            post_b64 = base64.b64encode(post_png).decode("ascii")
+                            wire_png = post_png
+                            if not (batch_had_resize or collaborator_intervened or batch_had_error
+                                    or s1_evidence_map or any(r[0] == "take_screenshot" for r in results)):
+                                wire_png, crop_note = screen_update(prev_turn_png, post_png)
+                            post_b64 = base64.b64encode(wire_png).decode("ascii")
                     else:
                         post_hdr = executor.get_status()
                         post_b64 = None
@@ -1597,6 +1604,8 @@ def run_agent(args: argparse.Namespace) -> int:
                                     }
                                 )
                         elif post_b64 is not None and i == last_img_idx:
+                            if crop_note:
+                                res_blocks.append({"type": "text", "text": crop_note})
                             res_blocks.append({"type": "image", "data": post_b64, "mime_type": "image/png"})
                         function_responses.append(
                             {
