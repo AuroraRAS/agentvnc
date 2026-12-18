@@ -12,7 +12,7 @@ INTERACTIONS_API_REVISION = "2026-05-20"
 GENAI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GENAI_UPLOAD_BASE = "https://generativelanguage.googleapis.com/upload/v1beta"
 
-DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_MODEL = "gemini-helium"
 DEFAULT_ASSISTANT_MODEL = "gemini-3.8-flash"
 DEFAULT_SYSTEM_ONE_MODEL = "jev-latest"
 TYPESAFE_SYSTEM_ONE_URL = "https://api.typesafe.ai/v1/systemone"
