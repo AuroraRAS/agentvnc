@@ -380,8 +380,8 @@ FTP server that bridges standard FTP commands (including ``LIST``/``MLSD``,
 ``RETR``, ``STOR``/``APPE``, ``REST``, ``SIZE``/``MDTM``, ``MKD``, ``RMD``,
 ``DELE``, ``RNFR``/``RNTO``, and ``PASV``/``EPSV``/``PORT``/``EPRT``) onto the
 remote VNC server's RFB file transfer extension.  It supports TightVNC 2.x
-(``Tight2``), TightVNC 1.3.x (``Tight13``), and UltraVNC (``Ultra``) file
-transfer protocols and works in both GUI and ``-Headless`` modes.
+(``Tight2``), TightVNC 1.3.x (``Tight13``), UltraVNC (``Ultra``), and RealVNC
+File Transfer and File Manager (``RealVNC``) in both GUI and ``-Headless`` modes.
 
 FTP Bridge Viewer Options
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -396,8 +396,33 @@ FTP Bridge Viewer Options
 * ``-FtpUsername <username>`` / ``-FtpPassword <password>`` - Optional login
   credentials required by the local FTP bridge (by default any login is
   accepted).
-* ``-FtpProtocol <Auto|Tight2|Tight13|Ultra>`` - Preferred RFB file transfer
+* ``-FtpProtocol <Auto|Tight2|Tight13|Ultra|RealVNC>`` - Preferred RFB file transfer
   protocol (default: ``Auto``).
+
+RealVNC File Transfer and File Manager
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Enable ``-FtpServer`` before connecting, or use ``--ftp`` with the agent.
+With the default ``Auto`` setting, the viewer negotiates RFB 4.1 when the
+server advertises RFB 4.1 or 5.0. For newer banners, select
+``-FtpProtocol RealVNC`` or ``--ftp-protocol RealVNC`` explicitly.
+The server must allow direct connections and enable one of the following
+extensions.
+
+* **File Manager (Fops version 3)** supports browsing, downloads, new
+  uploads, directory creation, rename and deletion. The bridge checks for
+  existing names and rejects duplicate uploads because RealVNC can silently
+  create a numbered copy.
+* **Legacy File Transfer** lists only individual files offered from the
+  server's File Transfer dialog. The FTP root ``/`` stays empty until someone
+  offers a file. A successful download consumes the offer. Upload to
+  ``/filename`` to send a file to the server's configured destination.
+  The server chooses where to save it. Remote directory browsing, folder
+  transfers, rename and deletion are unavailable.
+
+Both extensions use temporary files on the viewer computer to determine
+upload sizes before transmission. Neither supports resume or append to
+existing files.
 
 GUI and CLI Usage
 ~~~~~~~~~~~~~~~~~
