@@ -864,6 +864,9 @@ void AgentBridge::handleRequest(const InboundRequest& req)
       case rfb::FileTransferProtocol::Ultra:
         ftpProtocolStr = "Ultra";
         break;
+      case rfb::FileTransferProtocol::RealVNC:
+        ftpProtocolStr = "RealVNC";
+        break;
       case rfb::FileTransferProtocol::Unsupported:
       default:
         ftpProtocolStr = "none";
