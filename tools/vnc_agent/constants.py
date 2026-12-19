@@ -25,7 +25,7 @@ DEFAULT_COMPUTER_USE_ENVIRONMENT = "desktop"
 
 THINKING_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "default")
 RECOVERY_THINKING_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "off")
-FTP_PROTOCOLS: Tuple[str, ...] = ("Auto", "Tight2", "Tight13", "Ultra")
+FTP_PROTOCOLS: Tuple[str, ...] = ("Auto", "Tight2", "Tight13", "Ultra", "RealVNC")
 
 DEFAULT_FILE_READ_MAX_BYTES = 131072
 MAX_FILE_READ_BYTES = 1048576
