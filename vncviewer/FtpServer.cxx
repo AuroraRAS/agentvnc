@@ -1154,6 +1154,7 @@ void FtpServer::processControlLine(ClientSession* s, const std::string& rawLine)
     sendReply(s, std::string("211-Features:\r\n"
       " MDTM\r\n") +
       (resume ? " REST STREAM\r\n" : "") +
+      (ft && ft->caps().realVNCLegacy ? " X-REALVNC-FILETRANSFER\r\n" : "") +
       " SIZE\r\n"
       " MLST type*;size*;modify*;\r\n"
       " MLSD\r\n"
@@ -1596,6 +1597,11 @@ void FtpServer::processControlLine(ClientSession* s, const std::string& rawLine)
     if (!caps.canUpload) {
       closeDataChannel(s);
       sendReply(s, "550 File upload not supported by server.");
+      return;
+    }
+    if (cmd == "APPE" && caps.realVNCLegacy) {
+      closeDataChannel(s);
+      sendReply(s, "550 Legacy File Transfer cannot append to a file.");
       return;
     }
     if (cmd == "STOR" && off > 0 && !caps.canResumeUpload) {

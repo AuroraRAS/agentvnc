@@ -57,11 +57,13 @@ CMsgWriter::~CMsgWriter()
 void CMsgWriter::writeClientInit(bool shared)
 {
   if (server->isVersion(4, 1)) {
-    startMsg(rfb4EnableExtension);
-    os->writeU8(5);
-    os->writeBytes((const uint8_t*)"CFops", 5);
-    os->writeU8(1);
-    endMsg();
+    for (const char* name : {"CFops", "FileTransfer"}) {
+      startMsg(rfb4EnableExtension);
+      os->writeU8(strlen(name));
+      os->writeBytes((const uint8_t*)name, strlen(name));
+      os->writeU8(1);
+      endMsg();
+    }
     startMsg(rfb4Init);
   }
   os->writeU8(shared);
@@ -648,14 +650,19 @@ void CMsgWriter::writeRealVNCSync(uint32_t id)
 void CMsgWriter::writeRealVNCFileMessage(const char* name, const uint8_t* data,
                                          size_t length)
 {
-  if (!server->isVersion(4, 1) || strlen(name) > 255)
+  if (!server->isVersion(4, 1) || (name && strlen(name) > 255))
     throw std::logic_error("Invalid RealVNC extension message");
 
   startMsg(rfb4Extension);
-  os->writeU8(5);
-  os->writeBytes((const uint8_t*)"SFops", 5);
-  os->writeU8(strlen(name));
-  os->writeBytes((const uint8_t*)name, strlen(name));
+  // Fops has named operations. Legacy FileTransfer uses a numeric
+  // opcode at the start of the payload instead.
+  const char* extension = name ? "SFops" : "FileTransfer";
+  os->writeU8(strlen(extension));
+  os->writeBytes((const uint8_t*)extension, strlen(extension));
+  if (name) {
+    os->writeU8(strlen(name));
+    os->writeBytes((const uint8_t*)name, strlen(name));
+  }
   if (length)
     os->writeBytes(data, length);
   endMsg();

@@ -54,6 +54,7 @@ namespace rfb {
     bool canDelete;
     bool canRename;
     bool canCompress;
+    bool realVNCLegacy = false;
     int ultraVersion;
     uint32_t ultraBlockSize;
     bool ultraUnicode;

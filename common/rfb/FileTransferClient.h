@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -106,6 +107,8 @@ namespace rfb {
                              const uint8_t server2client[32]);
     void onServerInit();
     void onRealVNCEnabled(bool enabled);
+    void onRealVNCLegacyEnabled(bool enabled);
+    void onRealVNCLegacyMessage(rdr::InStream* input);
     void onRealVNCMessage(const std::string& name, rdr::InStream* input);
     void onFenceReply();
     void onTight13CancelFenceReply();
@@ -221,7 +224,29 @@ namespace rfb {
       std::unique_ptr<FILE, int (*)(FILE*)> spool{nullptr, fclose};
     } real;
 
+    // Legacy FileTransfer shares are pushed by the sender. There is
+    // no operation to enumerate arbitrary directories on the peer.
+    struct LegacyShare {
+      bool complete = false;
+      std::vector<FileEntry> files;
+    };
+    struct LegacyState {
+      bool enabled = false;
+      bool requested = false;
+      uint32_t share = 0;
+      uint32_t stream = 0;
+      uint32_t sequence = 0;
+      uint64_t modTime = 0;
+      std::map<uint32_t, LegacyShare> shares;
+    } legacy;
+
     void startRealVNC();
+    void realVNCReady(bool legacyMode);
+    void prepareRealVNCUpload();
+    void startLegacyDownload(const std::string& path);
+    void sendLegacyData(uint64_t end);
+    void cancelLegacyTransfer();
+    void releaseLegacyShare(uint32_t id);
     void scanRealVNCDirectory(const std::string& path);
     void realVNCListResult(rdr::InStream* input);
     void startRealVNCDownload(const std::string& path, uint64_t offset);

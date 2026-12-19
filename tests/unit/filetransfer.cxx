@@ -1328,7 +1328,9 @@ protected:
     return bytes;
   }
 
-  void SetUp() override
+  void SetUp() override { initialise(true, false); }
+
+  void initialise(bool manager, bool legacy)
   {
     // Match the viewer launched by the agent with --ftp and no override.
     ft.setAutoDetectRealVNC(true);
@@ -1341,13 +1343,21 @@ protected:
     EXPECT_EQ(sent(), Bytes(version.begin(), version.end()));
     receive({1, 1, 0, 0, 0, 0});
     EXPECT_EQ(sent(), (Bytes{1, 0x80, 9, 0, 17, 5, 'C', 'F', 'o', 'p', 's',
-                             1, 0x80, 3, 0, 16, 0}));
-    receive(frame(17, {5, 'S', 'F', 'o', 'p', 's', 1}));
+                             1, 0x80, 16, 0, 17, 12, 'F', 'i', 'l', 'e', 'T',
+                             'r', 'a', 'n', 's', 'f', 'e', 'r', 1,
+                             0x80, 3, 0, 16, 0}));
+    if (legacy)
+      receive(frame(17, {12, 'F', 'i', 'l', 'e', 'T', 'r', 'a', 'n', 's',
+                          'f', 'e', 'r', 1}));
+    if (manager)
+      receive(frame(17, {5, 'S', 'F', 'o', 'p', 's', 1}));
     EXPECT_FALSE(ft.isSupported());
     EXPECT_EQ(output.length(), 0u);
     receive(frame(16, {0, 2, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255,
                        16, 8, 0, 0, 0, 0, 4, 't', 'e', 's', 't'}));
     Bytes bytes = sent();
+    if (!manager)
+      return;
     Bytes init = fops("ClientInit", {3}, true);
     ASSERT_GE(bytes.size(), init.size());
     EXPECT_TRUE(std::equal(init.begin(), init.end(), bytes.begin()));
@@ -1365,6 +1375,143 @@ protected:
     EXPECT_FALSE(handler.lastCaps.canResumeUpload);
   }
 };
+
+Bytes transfer(uint32_t code, const Bytes& payload)
+{
+  Bytes data;
+  appendString(&data, "FileTransfer", true);
+  appendU32BE(&data, code);
+  data.insert(data.end(), payload.begin(), payload.end());
+  return frame(18, data);
+}
+
+class LegacyRealVNC : public RealVNC {
+protected:
+  void SetUp() override
+  {
+    initialise(false, true);
+    ASSERT_TRUE(ft.isSupported());
+    ASSERT_TRUE(handler.lastCaps.realVNCLegacy);
+    EXPECT_FALSE(handler.lastCaps.canMkdir);
+    EXPECT_FALSE(handler.lastCaps.canRename);
+    EXPECT_FALSE(handler.lastCaps.canDelete);
+  }
+
+  void offer(uint64_t size = 3)
+  {
+    receive(transfer(1, {0, 0, 0, 42, 0, 0, 0, 0, 1}));
+    EXPECT_EQ(sent(), transfer(2, {0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0}));
+    Bytes files{0, 0, 0, 42, 0, 0, 0, 1};
+    appendString(&files, "x");
+    appendU64BE(&files, size);
+    files.resize(files.size() + 28);
+    appendU32BE(&files, 1);
+    appendString(&files, "UNIX", true);
+    files.insert(files.end(), {0, 0, 0, 2, 0x81, 0xed});
+    receive(transfer(3, files));
+    receive(transfer(3, {0, 0, 0, 42, 0, 0, 0, 0}));
+  }
+};
+
+TEST_F(LegacyRealVNC, ListsAndReceivesOfferedFilesOnly)
+{
+  ft.listDirectory("/");
+  EXPECT_TRUE(handler.lastListOk);
+  EXPECT_TRUE(handler.lastEntries.empty());
+  ft.listDirectory("/C:");
+  EXPECT_FALSE(handler.lastListOk);
+  ft.startDownload("/other", 0);
+  EXPECT_FALSE(handler.lastDownloadStartedOk);
+  EXPECT_TRUE(sent().empty());
+  offer();
+  ft.listDirectory("/");
+  ASSERT_EQ(handler.lastEntries.size(), 1u);
+  EXPECT_EQ(handler.lastEntries[0].name, "x");
+  EXPECT_TRUE(handler.lastEntries[0].isExecutable);
+  ft.startDownload("/x", 0);
+  Bytes request{0, 0, 0, 1, 'x', 0, 0, 0, 42, 0, 0, 0, 1};
+  appendU64BE(&request, 4);
+  appendU64BE(&request, 0);
+  appendU64BE(&request, UINT64_MAX);
+  request.push_back(0);
+  EXPECT_EQ(sent(), transfer(4, request));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 3, 7, 0, 5}));
+  EXPECT_EQ(handler.downloadedBytes, (Bytes{7, 0, 5}));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 0}));
+  EXPECT_TRUE(handler.lastDownloadCompleteOk);
+  EXPECT_EQ(sent(), transfer(9, {0, 0, 0, 42}));
+  ft.listDirectory("/");
+  EXPECT_TRUE(handler.lastEntries.empty());
+}
+
+TEST_F(LegacyRealVNC, LastWindowIncludesEndOfFile)
+{
+  offer(65537);
+  ft.startDownload("/x", 0);
+  sent();
+  Bytes data{0, 0, 0, 42, 0, 0, 0, 1, 0x40, 0};
+  data.resize(data.size() + 16384);
+  for (int i = 0; i < 4; ++i)
+    receive(transfer(6, data));
+  ft.requestMoreDownloadData();
+  Bytes renew{0, 0, 0, 42, 0, 0, 0, 1};
+  appendU64BE(&renew, 65538);
+  EXPECT_EQ(sent(), transfer(5, renew));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 1, 1}));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 0}));
+  EXPECT_TRUE(handler.lastDownloadCompleteOk);
+}
+
+TEST_F(LegacyRealVNC, RejectsTruncatedDownloadsAndStaleStreams)
+{
+  offer();
+  ft.startDownload("/x", 0);
+  ft.cancelDownload();
+  ft.startDownload("/x", 0);
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 3, 1, 2, 3}));
+  EXPECT_TRUE(handler.downloadedBytes.empty());
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 2, 0, 0}));
+  EXPECT_FALSE(handler.lastDownloadCompleteOk);
+  EXPECT_FALSE(ft.isBusy());
+}
+
+TEST_F(LegacyRealVNC, UploadUsesSlidingWindowAndWaitsForRelease)
+{
+  ft.startUpload("/dir/x", true, 0);
+  EXPECT_FALSE(handler.lastUploadReadyOk);
+  ft.startUpload("/x", true, 0);
+  ASSERT_TRUE(handler.lastUploadReadyOk);
+  Bytes data{4, 0, 7};
+  ft.sendUploadData(data.data(), data.size());
+  ft.finishUpload(123);
+  EXPECT_EQ(sent(), transfer(1, {0, 0, 0, 1, 0, 0, 0, 0, 1}));
+  receive(transfer(2, {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}));
+  Bytes manifest{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 'x'};
+  appendU64BE(&manifest, 3);
+  for (int i = 0; i < 3; i++)
+    appendU64BE(&manifest, 116444737230000000ULL);
+  appendU64BE(&manifest, 0);
+  Bytes expected = transfer(3, manifest);
+  Bytes end = transfer(3, {0, 0, 0, 1, 0, 0, 0, 0});
+  expected.insert(expected.end(), end.begin(), end.end());
+  EXPECT_EQ(sent(), expected);
+  Bytes request{0, 0, 0, 1, 'x', 0, 0, 0, 1, 0, 0, 0, 8};
+  appendU64BE(&request, 2);
+  appendU64BE(&request, 0);
+  appendU64BE(&request, UINT64_MAX);
+  request.push_back(1);
+  receive(transfer(4, request));
+  EXPECT_EQ(sent(), transfer(6, {0, 0, 0, 1, 0, 0, 0, 8, 0, 2, 4, 0}));
+  receive(transfer(5, {0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 3}));
+  expected = transfer(6, {0, 0, 0, 1, 0, 0, 0, 8, 0, 1, 7});
+  end = transfer(6, {0, 0, 0, 1, 0, 0, 0, 8, 0, 0});
+  expected.insert(expected.end(), end.begin(), end.end());
+  EXPECT_EQ(sent(), expected);
+  EXPECT_EQ(handler.uploadCompleteCount, 0);
+  receive(transfer(9, {0, 0, 0, 1}));
+  EXPECT_TRUE(handler.lastUploadCompleteOk);
+  EXPECT_FALSE(ft.isBusy());
+}
 
 TEST_F(RealVNC, FramedZRLEOmitsLength)
 {

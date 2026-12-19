@@ -38,6 +38,18 @@ core::LogWriter vlog("RealVNC");
 const uint64_t fileTimeEpoch = 116444736000000000ULL;
 const uint64_t ticksPerSecond = 10000000;
 
+enum LegacyOperation : uint32_t {
+  shareControl = 1,
+  requestManifest = 2,
+  shareManifest = 3,
+  requestStream = 4,
+  extendWindow = 5,
+  streamData = 6,
+  senderAbort = 7,
+  receiverAbort = 8,
+  releaseShare = 9
+};
+
 // Fops uses short strings for message names, errors and attribute tags,
 // and 32-bit lengths for UTF-8 paths and filenames.
 struct Message : rdr::MemOutStream {
@@ -84,11 +96,11 @@ std::string readError(rdr::InStream* in)
   return message.empty() ? code : message;
 }
 
-FileEntry readEntry(rdr::InStream* in)
+FileEntry readEntry(rdr::InStream* in, bool legacy = false)
 {
   FileEntry entry;
   entry.name = readString(in);
-  if (in->avail() < 37)
+  if (in->avail() < (legacy ? 40u : 37u))
     throw protocol_error("Truncated RealVNC entry");
   entry.size = readNumber(in);
   uint64_t time = readNumber(in);
@@ -96,12 +108,12 @@ FileEntry readEntry(rdr::InStream* in)
     entry.mtime = (time - fileTimeEpoch) / ticksPerSecond;
   in->skip(16); // creation and access time
   entry.isDir = (in->readU32() & 1) != 0;
-  unsigned attributes = in->readU8();
+  unsigned attributes = legacy ? in->readU32() : in->readU8();
   while (attributes--) {
     std::string tag = readString(in, true);
-    if (in->avail() < 2)
+    if (in->avail() < (legacy ? 4u : 2u))
       throw protocol_error("Missing RealVNC attribute size");
-    size_t length = in->readU16();
+    size_t length = legacy ? in->readU32() : in->readU16();
     if (length > in->avail())
       throw protocol_error("Truncated RealVNC attribute");
     if (tag == "UNIX" && length == 2)
@@ -159,13 +171,16 @@ void FileTransferClient::onRealVNCEnabled(bool enabled)
   if (!server_->isVersion(4, 1))
     return;
   if (!enabled) {
+    real.enabled = false;
+    if (caps_.realVNCLegacy)
+      return;
     vlog.info("File Manager unavailable");
     ready_ = false;
     caps_ = FileTransferCaps();
     server_->fileTransferCaps = caps_;
     real.pending.clear();
-    real.enabled = false;
     failActiveOp("RealVNC File Manager unavailable");
+    startRealVNC();
   } else if (!real.enabled) {
     real.enabled = true;
     startRealVNC();
@@ -174,9 +189,15 @@ void FileTransferClient::onRealVNCEnabled(bool enabled)
 
 void FileTransferClient::startRealVNC()
 {
-  if (!real.enabled || !serverInitDone_ || !writer_ || ready_ ||
-      opState_ != OpState::Idle)
+  if (!serverInitDone_ || !writer_ || ready_ || opState_ != OpState::Idle)
     return;
+  if (!real.enabled) {
+    if (legacy.enabled) {
+      vlog.info("Legacy FileTransfer enabled. FTP root lists offered files only");
+      realVNCReady(true);
+    }
+    return;
+  }
   vlog.info("Server enabled SFops, requesting File Manager v3");
   opState_ = OpState::Probing;
   const uint8_t version = 3;
@@ -185,6 +206,29 @@ void FileTransferClient::startRealVNC()
 
 void FileTransferClient::scanRealVNCDirectory(const std::string& path)
 {
+  if (caps_.realVNCLegacy) {
+    if (opState_ == OpState::Uploading) {
+      if (!path.empty() || real.path.find(':') != std::string::npos) {
+        failActiveOp("Legacy File Transfer accepts only a filename at FTP root");
+        return;
+      }
+      prepareRealVNCUpload();
+      return;
+    }
+    if (path != "/") {
+      failActiveOp("Legacy File Transfer has no remote directories");
+      return;
+    }
+    std::vector<FileEntry> files;
+    for (const auto& share : legacy.shares) {
+      if (share.second.complete)
+        files.insert(files.end(), share.second.files.begin(), share.second.files.end());
+    }
+    opState_ = OpState::Idle;
+    if (handler_)
+      handler_->onListComplete(true, files, "");
+    return;
+  }
   real.pending = "DirScanResult";
   Message msg;
   msg.path(wirePath(path));
@@ -258,8 +302,12 @@ void FileTransferClient::realVNCListResult(rdr::InStream* in)
     return;
   }
 
-  // FTP STOR supplies no size. Fops requires it up front, then pulls
-  // ranges. Keep memory bounded and close the spool on every exit.
+  prepareRealVNCUpload();
+}
+
+void FileTransferClient::prepareRealVNCUpload()
+{
+  // FTP STOR supplies no size. Both RealVNC protocols require it up front.
   real.spool.reset(tmpfile());
   if (!real.spool) {
     failActiveOp("Cannot create RealVNC upload spool");
@@ -279,6 +327,10 @@ void FileTransferClient::startRealVNCDownload(const std::string& path,
     return;
   }
   real.position = real.requested = 0;
+  if (caps_.realVNCLegacy) {
+    startLegacyDownload(path);
+    return;
+  }
   Message msg;
   msg.number(++real.id);
   msg.path(wirePath(path));
@@ -293,6 +345,15 @@ void FileTransferClient::requestRealVNCData()
     return;
   real.requested += std::min<uint64_t>(65536, real.size - real.position);
   Message msg;
+  if (caps_.realVNCLegacy) {
+    msg.writeU32(extendWindow);
+    msg.writeU32(legacy.share);
+    msg.writeU32(legacy.stream);
+    // The sender needs credit beyond the last byte to detect EOF.
+    msg.number(real.requested + (real.requested == real.size));
+    msg.send(writer_, nullptr);
+    return;
+  }
   msg.number(real.id);
   msg.number(real.requested); // exclusive end, not a starting offset
   msg.send(writer_, "DataReq");
@@ -308,6 +369,17 @@ void FileTransferClient::offerRealVNCUpload(uint64_t modTimeSec)
   }
   real.offered = true;
   Message msg;
+  if (caps_.realVNCLegacy) {
+    legacy.share = ++legacy.sequence;
+    legacy.requested = false;
+    legacy.modTime = modTimeSec;
+    msg.writeU32(shareControl);
+    msg.writeU32(legacy.share);
+    msg.writeU32(0);
+    msg.writeU8(1);
+    msg.send(writer_, nullptr);
+    return;
+  }
   msg.number(++real.id);
   std::string name = leaf(real.path);
   msg.path(name);
@@ -352,12 +424,13 @@ void FileTransferClient::sendRealVNCChunks(uint64_t end)
 
 void FileTransferClient::cancelRealVNC()
 {
-  if (!real.pending.empty()) {
+  if (caps_.realVNCLegacy) {
+    cancelLegacyTransfer();
+  } else if (!real.pending.empty()) {
     opState_ = OpState::DrainingCancel;
     return;
-  }
-  if (opState_ == OpState::Downloading ||
-      (opState_ == OpState::Uploading && real.offered)) {
+  } else if (opState_ == OpState::Downloading ||
+           (opState_ == OpState::Uploading && real.offered)) {
     Message msg;
     msg.number(real.id);
     msg.pad(2);
@@ -373,7 +446,7 @@ void FileTransferClient::cancelRealVNC()
 void FileTransferClient::onRealVNCMessage(const std::string& name,
                                          rdr::InStream* in)
 {
-  if (!real.enabled)
+  if (!real.enabled || caps_.realVNCLegacy)
     return;
   if (name == "FopsFailed" || name == "ClientClose") {
     onRealVNCEnabled(false);
@@ -394,14 +467,7 @@ void FileTransferClient::onRealVNCMessage(const std::string& name,
     readString(in); // computer name
     readString(in); // home
     readString(in); // initial directory
-    opState_ = OpState::Idle;
-    ready_ = true;
-    caps_.protocol = FileTransferProtocol::RealVNC;
-    caps_.canList = caps_.canDownload = caps_.canUpload = true;
-    caps_.canMkdir = caps_.canDelete = caps_.canRename = true;
-    server_->fileTransferCaps = caps_;
-    if (handler_)
-      handler_->onFileTransferReady(caps_);
+    realVNCReady(false);
     return;
   }
   if (!ready_)
@@ -486,5 +552,273 @@ void FileTransferClient::onRealVNCMessage(const std::string& name,
       if (handler_)
         handler_->onUploadComplete(true, "");
     }
+  }
+}
+
+void FileTransferClient::realVNCReady(bool legacyMode)
+{
+  opState_ = OpState::Idle;
+  ready_ = true;
+  caps_.protocol = FileTransferProtocol::RealVNC;
+  caps_.realVNCLegacy = legacyMode;
+  caps_.canList = caps_.canDownload = caps_.canUpload = true;
+  caps_.canMkdir = caps_.canDelete = caps_.canRename = !legacyMode;
+  server_->fileTransferCaps = caps_;
+  if (handler_)
+    handler_->onFileTransferReady(caps_);
+}
+
+void FileTransferClient::onRealVNCLegacyEnabled(bool enabled)
+{
+  legacy.enabled = enabled;
+  if (enabled) {
+    startRealVNC();
+  } else if (caps_.realVNCLegacy) {
+    legacy.shares.clear();
+    ready_ = false;
+    caps_ = FileTransferCaps();
+    server_->fileTransferCaps = caps_;
+    failActiveOp("RealVNC File Transfer disabled");
+    startRealVNC();
+  }
+}
+
+// Legacy FileTransfer exchanges offers, not remote paths. The sender
+// advertises a share, the receiver asks for its manifest, then pulls
+// each file through a separately numbered stream with a sliding window.
+void FileTransferClient::startLegacyDownload(const std::string& path)
+{
+  for (const auto& share : legacy.shares) {
+    if (!share.second.complete)
+      continue;
+    for (const auto& file : share.second.files) {
+      if ("/" + file.name != path)
+        continue;
+      legacy.share = share.first;
+      legacy.stream = ++legacy.sequence;
+      real.size = file.size;
+      real.path = file.name;
+      real.requested = std::min<uint64_t>(65536, real.size);
+      Message request;
+      request.writeU32(requestStream);
+      request.path(file.name);
+      request.writeU32(legacy.share);
+      request.writeU32(legacy.stream);
+      // Leave room for EOF even if the file fills the initial window.
+      request.number(real.requested + (real.requested == real.size));
+      request.number(0);
+      request.number(UINT64_MAX);
+      request.writeU8(0); // uncompressed
+      request.send(writer_, nullptr);
+      downloadStarted_ = true;
+      if (handler_)
+        handler_->onDownloadStarted(true, real.size, true, "");
+      return;
+    }
+  }
+  failActiveOp("File has not been offered by the RealVNC server");
+}
+
+void FileTransferClient::releaseLegacyShare(uint32_t id)
+{
+  legacy.shares.erase(id);
+  Message release;
+  release.writeU32(releaseShare);
+  release.writeU32(id);
+  release.send(writer_, nullptr);
+}
+
+void FileTransferClient::cancelLegacyTransfer()
+{
+  Message cancel;
+  if (opState_ == OpState::Uploading && real.offered) {
+    cancel.writeU32(shareControl);
+    cancel.writeU32(legacy.share);
+    cancel.writeU32(1); // withdraw the share
+    cancel.send(writer_, nullptr);
+  } else if (opState_ == OpState::Downloading && downloadStarted_) {
+    cancel.writeU32(receiverAbort);
+    cancel.writeU32(legacy.share);
+    cancel.writeU32(legacy.stream);
+    cancel.send(writer_, nullptr);
+  }
+}
+
+void FileTransferClient::sendLegacyData(uint64_t end)
+{
+  end = std::min(end, real.size);
+  if (end < real.position || end - real.position > 1024 * 1024) {
+    cancelLegacyTransfer();
+    failActiveOp("Invalid RealVNC File Transfer window");
+    return;
+  }
+  uint8_t buffer[8192];
+  while (real.position < end) {
+    size_t n = std::min<uint64_t>(sizeof(buffer), end - real.position);
+    if (fread(buffer, 1, n, real.spool.get()) != n) {
+      cancelLegacyTransfer();
+      failActiveOp("Cannot read RealVNC upload spool");
+      return;
+    }
+    Message data;
+    data.writeU32(streamData);
+    data.writeU32(legacy.share);
+    data.writeU32(legacy.stream);
+    data.writeU16(n);
+    data.writeBytes(buffer, n);
+    data.send(writer_, nullptr);
+    real.position += n;
+  }
+  if (real.position == real.size) {
+    Message eof;
+    eof.writeU32(streamData);
+    eof.writeU32(legacy.share);
+    eof.writeU32(legacy.stream);
+    eof.writeU16(0);
+    eof.send(writer_, nullptr);
+  }
+  if (handler_)
+    handler_->onUploadProgress();
+}
+
+void FileTransferClient::onRealVNCLegacyMessage(rdr::InStream* in)
+{
+  if (!caps_.realVNCLegacy)
+    return;
+  uint32_t op = in->readU32();
+  std::string path;
+  if (op == requestStream)
+    path = readString(in);
+  uint32_t id = in->readU32();
+  bool downloading = opState_ == OpState::Downloading && id == legacy.share;
+  if (op == shareControl) {
+    if (in->readU32() != 0) {
+      legacy.shares.erase(id);
+      if (downloading)
+        failActiveOp("RealVNC file offer withdrawn");
+      return;
+    }
+    in->readU8(); // offer flags
+    if (legacy.shares.count(id))
+      return;
+    if (legacy.shares.size() >= 64) {
+      releaseLegacyShare(id);
+      return;
+    }
+    legacy.shares.emplace(id, LegacyShare());
+    Message list;
+    list.writeU32(requestManifest);
+    list.writeU32(id);
+    list.path("");
+    list.writeU32(0);
+    list.send(writer_, nullptr);
+    return;
+  }
+  if (op == shareManifest) {
+    auto it = legacy.shares.find(id);
+    if (it == legacy.shares.end() || it->second.complete)
+      return;
+    LegacyShare& share = it->second;
+    uint32_t count = in->readU32();
+    if (!count) {
+      share.complete = true;
+      if (share.files.empty())
+        releaseLegacyShare(id);
+      return;
+    }
+    if (count > 1024 - share.files.size() || count > in->avail() / 44) {
+      releaseLegacyShare(id);
+      return;
+    }
+    while (count--) {
+      FileEntry file = readEntry(in, true);
+      if (!file.isDir && file.size < UINT64_MAX &&
+          !file.name.empty() && file.name.size() <= 255 &&
+          file.name != "." && file.name != ".." &&
+          file.name.find_first_of("/\\:\r\n") == std::string::npos)
+        share.files.push_back(file);
+    }
+    return;
+  }
+  if (downloading && (op == streamData || op == senderAbort)) {
+    if (in->readU32() != legacy.stream)
+      return;
+    if (op == senderAbort) {
+      failActiveOp("RealVNC sender aborted download");
+      return;
+    }
+    size_t length = in->readU16();
+    if (length != in->avail() || length > real.requested - real.position ||
+        (!length && real.position != real.size)) {
+      cancelLegacyTransfer();
+      failActiveOp("Invalid RealVNC file data");
+      return;
+    }
+    if (length) {
+      real.position += length;
+      if (handler_)
+        handler_->onDownloadData(in->getptr(length), length);
+      return;
+    }
+    auto& files = legacy.shares.at(id).files;
+    files.erase(std::remove_if(files.begin(), files.end(), [&](const FileEntry& f) {
+      return f.name == real.path;
+    }), files.end());
+    if (files.empty())
+      releaseLegacyShare(id);
+    opState_ = OpState::Idle;
+    if (handler_)
+      handler_->onDownloadComplete(true, "");
+    return;
+  }
+  if (opState_ != OpState::Uploading || !real.offered || id != legacy.share)
+    return;
+
+  if (op == requestManifest) {
+    Message list;
+    list.writeU32(shareManifest);
+    list.writeU32(id);
+    list.writeU32(1);
+    list.path(leaf(real.path));
+    list.number(real.size);
+    for (int i = 0; i < 3; ++i)
+      list.number(fileTimeEpoch + legacy.modTime * ticksPerSecond);
+    list.writeU32(0);
+    list.writeU32(0);
+    list.send(writer_, nullptr);
+    Message eof;
+    eof.writeU32(shareManifest);
+    eof.writeU32(id);
+    eof.writeU32(0);
+    eof.send(writer_, nullptr);
+  } else if (op == requestStream) {
+    uint32_t stream = in->readU32();
+    uint64_t window = readNumber(in);
+    uint64_t start = readNumber(in);
+    uint64_t end = readNumber(in);
+    in->readU8(); // the receiver permits compression, raw chunks are valid
+    if (legacy.requested || path != leaf(real.path) || start || end < real.size) {
+      cancelLegacyTransfer();
+      failActiveOp("Unexpected RealVNC file request");
+      return;
+    }
+    legacy.stream = stream;
+    legacy.requested = true;
+    sendLegacyData(window);
+  } else if (op == extendWindow && legacy.requested) {
+    if (in->readU32() == legacy.stream && real.position < real.size)
+      sendLegacyData(readNumber(in));
+  } else if (op == receiverAbort && legacy.requested) {
+    if (in->readU32() == legacy.stream)
+      failActiveOp("RealVNC receiver cancelled upload");
+  } else if (op == releaseShare) {
+    if (!legacy.requested || real.position != real.size) {
+      failActiveOp("RealVNC receiver declined upload");
+      return;
+    }
+    real.spool.reset();
+    opState_ = OpState::Idle;
+    if (handler_)
+      handler_->onUploadComplete(true, "");
   }
 }

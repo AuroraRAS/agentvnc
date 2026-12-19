@@ -96,8 +96,12 @@ void CConnection::readRealVNCMsg(rdr::InStream* input)
       bool enabled = input->readU8() != 0;
       if (name == "SFops")
         fileTransfer.onRealVNCEnabled(enabled);
+      else if (name == "FileTransfer")
+        fileTransfer.onRealVNCLegacyEnabled(enabled);
     } else if (name == "CFops" && state_ == RFBSTATE_NORMAL) {
       fileTransfer.onRealVNCMessage(readName(input), input);
+    } else if (name == "FileTransfer" && state_ == RFBSTATE_NORMAL) {
+      fileTransfer.onRealVNCLegacyMessage(input);
     }
     // Other extensions have independent, self-contained payloads.
     return;

@@ -119,6 +119,7 @@ FileTransferClient::FileTransferClient(ServerParams* server)
 void FileTransferClient::reset()
 {
   real = RealVNCState();
+  legacy = LegacyState();
   caps_ = FileTransferCaps();
   ready_ = false;
   serverInitDone_ = false;
@@ -364,8 +365,8 @@ void FileTransferClient::onServerInit()
 {
   serverInitDone_ = true;
   if (server_->isVersion(4, 1)) {
-    if (!real.enabled)
-      vlog.info("Server did not enable RealVNC File Manager during initialisation");
+    if (!real.enabled && !legacy.enabled)
+      vlog.info("Server did not enable a RealVNC file transfer extension");
     startRealVNC();
     return;
   }
@@ -912,6 +913,10 @@ void FileTransferClient::createDirectory(const std::string& path)
 
   switch (caps_.protocol) {
   case FileTransferProtocol::RealVNC:
+    if (!caps_.canMkdir) {
+      failActiveOp("RealVNC File Transfer cannot create directories");
+      break;
+    }
     real.path = path;
     scanRealVNCDirectory(path.substr(0, path.rfind('/')));
     break;
