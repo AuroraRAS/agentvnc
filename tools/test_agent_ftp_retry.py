@@ -21,6 +21,7 @@ class FtpRecoveryTest(unittest.TestCase):
         factory.side_effect = [first, second, third]
         first.probe.side_effect = second.probe.side_effect = TimeoutError("timeout")
         third.probe.return_value = {"supported": True}
+        third.legacy_realvnc = False
         client = runner._probe_ftp_bridge(self.args, self.url)
         self.assertIsNone(client)
         first.close.assert_called_once()
@@ -40,9 +41,27 @@ class FtpRecoveryTest(unittest.TestCase):
         self.assertIsNone(self.executor.ftp_client)
 
     @patch.object(runner, "VncFtpClient")
+    def test_legacy_realvnc_notice(self, factory):
+        client = factory.return_value
+        client.legacy_realvnc = True
+        client.probe.return_value = {"supported": True, "root_entries": []}
+        with patch("builtins.print") as report:
+            self.assertIs(runner._probe_ftp_bridge(self.args, self.url), client)
+        self.assertIn("files offered", report.call_args.args[0])
+
+    def test_legacy_realvnc_prevents_partial_reads(self):
+        client = runner.VncFtpClient("127.0.0.1", 2121, "", "", 1)
+        client._features = ["X-REALVNC-FILETRANSFER"]
+        with patch.object(client, "stat", return_value={"exists": True, "size": 6}):
+            with self.assertRaisesRegex(ValueError, "one transfer"):
+                client.read_file("/sample", max_bytes=3)
+
+    @patch.object(runner, "VncFtpClient")
     def test_unsupported_bridge(self, factory):
         factory.return_value.probe.return_value = {"supported": False}
-        self.assertIsNone(runner._probe_ftp_bridge(self.args, self.url))
+        with patch("builtins.print") as report:
+            self.assertIsNone(runner._probe_ftp_bridge(self.args, self.url))
+        self.assertIn("unavailable in this session", report.call_args.args[0])
         factory.return_value.close.assert_called_once()
 
 

@@ -777,7 +777,7 @@ def run_live_tests(vnc_host: str, vncviewer_bin: str) -> int:
                     if status.get("ftp_running") and status.get("ftp_url") and status.get("ftp_ready"):
                         ftp_url = str(status["ftp_url"])
                         assert status.get("ftp_supported") is True, f"Unexpected ftp_supported: {status}"
-                        assert status.get("ftp_protocol") in ("Tight2", "Tight13", "Ultra"), status
+                        assert status.get("ftp_protocol") in ("Tight2", "Tight13", "Ultra", "RealVNC"), status
                         if log_url:
                             assert log_url == ftp_url, f"Log URL {log_url} != GET_STATUS {ftp_url}"
                         print(

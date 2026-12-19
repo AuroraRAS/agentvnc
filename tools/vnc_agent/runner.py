@@ -138,6 +138,9 @@ def _probe_ftp_bridge(args: argparse.Namespace, ftp_url: str) -> Optional[VncFtp
             time.sleep(0.15)
 
     if probe_res and probe_res.get("supported"):
+        if ftp_client.legacy_realvnc:
+            print("[INFO] Legacy RealVNC File Transfer is active. FTP root lists files offered "
+                  "by the server. Uploads go to the server's configured destination.")
         return ftp_client
 
     ftp_client.close()
@@ -145,7 +148,7 @@ def _probe_ftp_bridge(args: argparse.Namespace, ftp_url: str) -> Optional[VncFtp
         print(f"  [WARN] FTP probe failed at {redact_ftp_url(ftp_url)} ({last_probe_err}). "
               "Continuing without direct file tools.")
     else:
-        print("[INFO] Remote VNC server does not support RFB file transfer. "
+        print("[INFO] RFB file transfer is unavailable in this session. "
               "Continuing without direct file tools.")
     return None
 
@@ -714,7 +717,16 @@ def run_agent(args: argparse.Namespace) -> int:
                 instruction_parts = [SYSTEM_INSTRUCTION]
                 if environment in ENVIRONMENT_SYSTEM_INSTRUCTIONS:
                     instruction_parts.append(ENVIRONMENT_SYSTEM_INSTRUCTIONS[environment])
-                if enable_file_tools:
+                if ftp_client is not None and ftp_client.legacy_realvnc:
+                    instruction_parts.append(
+                        "Legacy RealVNC File Transfer is active. The FTP root / lists only files "
+                        "explicitly offered from the server's File Transfer dialog. Downloading "
+                        "consumes the offer. Use workspace_download_from_remote for large files. "
+                        "Upload a single /filename to the server's configured destination. "
+                        "Remote paths, directory operations, rename, delete, append and resume "
+                        "are unavailable through this bridge."
+                    )
+                elif enable_file_tools:
                     instruction_parts.append(FTP_SYSTEM_INSTRUCTION)
                 if enable_workspace_tools:
                     instruction_parts.append(WORKSPACE_SYSTEM_INSTRUCTION)
@@ -903,8 +915,9 @@ def run_agent(args: argparse.Namespace) -> int:
                 # The operator can restart FTP on a different auto-assigned port
                 # while the agent waits for the next instruction.
                 if not args.no_ftp and (task_index or not (args.prompt or "").strip()):
+                    previous_client = ftp_client
                     ftp_url, ftp_client = _refresh_ftp_bridge(args, executor, ftp_url, ftp_client)
-                    if ftp_active != (ftp_client is not None):
+                    if ftp_client is not previous_client:
                         ftp_active = ftp_client is not None
                         llm.tools, llm.system_instruction = model_config(ftp_active)
                         print(f"  [INFO] FTP bridge {'active' if ftp_active else 'inactive'}.")

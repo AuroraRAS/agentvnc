@@ -189,6 +189,11 @@ class VncFtpClient:
         self._features: List[str] = []
         self._lock = threading.RLock()
 
+    @property
+    def legacy_realvnc(self) -> bool:
+        """Legacy RealVNC offers are consumed by a successful download."""
+        return "X-REALVNC-FILETRANSFER" in self._features
+
     def close(self) -> None:
         with self._lock:
             ftp = self._ftp
@@ -429,7 +434,12 @@ class VncFtpClient:
             if st.get("type") == "dir":
                 raise IsADirectoryError(f"Remote path is a directory: {norm}")
             total_size = st.get("size")
-            if total_size is not None and offset >= int(total_size):
+            if self.legacy_realvnc and (offset or total_size is None or int(total_size) > limit):
+                raise ValueError(
+                    "Legacy RealVNC offers must be read in one transfer. "
+                    "Use workspace_download_from_remote for large files."
+                )
+            if not self.legacy_realvnc and total_size is not None and offset >= int(total_size):
                 empty_res: Dict[str, Any] = {
                     "status": "ok",
                     "path": norm,
@@ -479,7 +489,7 @@ class VncFtpClient:
 
                 return bytes(buf[:limit]), truncated_local
 
-            raw, truncated = self._run_with_retry(_do, idempotent=True)
+            raw, truncated = self._run_with_retry(_do, idempotent=not self.legacy_realvnc)
 
         eof = not truncated
         if total_size is not None and (offset + len(raw)) >= int(total_size):
@@ -591,12 +601,12 @@ class VncFtpClient:
                 ftp.storbinary(ftp_cmd, io.BytesIO(raw))
                 self._is_binary = True
 
-            self._run_with_retry(_do, idempotent=(not append))
+            self._run_with_retry(_do, idempotent=not append and not self.legacy_realvnc)
             return {
                 "status": "ok",
                 "path": norm,
                 "bytes_written": len(raw),
-                "mode": "append" if append else "overwrite",
+                "mode": "offer" if self.legacy_realvnc else ("append" if append else "overwrite"),
             }
 
     def delete(self, path: str, is_dir: bool = False) -> Dict[str, Any]:
@@ -707,7 +717,7 @@ class VncFtpClient:
                         pass
                     raise
 
-            tmp_path, total_bytes, sha256_hex = self._run_with_retry(_do, idempotent=True)
+            tmp_path, total_bytes, sha256_hex = self._run_with_retry(_do, idempotent=not self.legacy_realvnc)
             try:
                 if overwrite:
                     os.replace(tmp_path, local_abs_path)
@@ -762,7 +772,7 @@ class VncFtpClient:
                 self._is_binary = True
                 return size_sent, digest.hexdigest()
 
-            size_sent, sha256_hex = self._run_with_retry(_do, idempotent=True)
+            size_sent, sha256_hex = self._run_with_retry(_do, idempotent=not self.legacy_realvnc)
             return {
                 "status": "ok",
                 "remote_path": norm,
