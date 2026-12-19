@@ -43,6 +43,7 @@ namespace rfb {
     virtual ~CMsgReader();
 
     bool readServerInit();
+    void readRealVNCPayload(uint16_t type);
 
     // readMsg() reads a message, calling the handler as appropriate.
     bool readMsg();

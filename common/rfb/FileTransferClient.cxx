@@ -118,6 +118,8 @@ FileTransferClient::FileTransferClient(ServerParams* server)
 
 void FileTransferClient::reset()
 {
+  real = RealVNCState();
+  legacy = LegacyState();
   caps_ = FileTransferCaps();
   ready_ = false;
   serverInitDone_ = false;
@@ -362,6 +364,12 @@ void FileTransferClient::onServerTightCaps(
 void FileTransferClient::onServerInit()
 {
   serverInitDone_ = true;
+  if (server_->isVersion(4, 1)) {
+    if (!real.enabled && !legacy.enabled)
+      vlog.info("Server did not enable a RealVNC file transfer extension");
+    startRealVNC();
+    return;
+  }
 
   if (caps_.protocol == FileTransferProtocol::Tight2) {
     if (tight2CompressionProbeCap_ && writer_ != nullptr) {
@@ -446,6 +454,7 @@ void FileTransferClient::ensureReadyForOp()
 
 void FileTransferClient::failActiveOp(const std::string& error)
 {
+  real.spool.reset();
   OpState prev = opState_;
   opState_ = OpState::Idle;
   commandKind_ = CommandKind::NoneOp;
@@ -484,10 +493,15 @@ void FileTransferClient::failActiveOp(const std::string& error)
 void FileTransferClient::listDirectory(const std::string& path)
 {
   ensureReadyForOp();
+  validateRealVNCPath(path, true);
   pendingEntries_.clear();
   opState_ = OpState::Listing;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    scanRealVNCDirectory(path);
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2FileListRequest(caps_.canCompress ? 1 : 0,
@@ -527,11 +541,16 @@ void FileTransferClient::listDirectory(const std::string& path)
 void FileTransferClient::startDownload(const std::string& path, uint64_t offset)
 {
   ensureReadyForOp();
+  validateRealVNCPath(path);
   opState_ = OpState::Downloading;
   downloadStarted_ = false;
   ultraDownloadSkipBytes_ = offset;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    startRealVNCDownload(path, offset);
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2DownloadStartRequest(toTight2Path(path), offset);
@@ -561,6 +580,8 @@ void FileTransferClient::requestMoreDownloadData()
 {
   if (opState_ != OpState::Downloading)
     return;
+  if (caps_.protocol == FileTransferProtocol::RealVNC)
+    requestRealVNCData();
   if (caps_.protocol == FileTransferProtocol::Tight2 && !tight2ReplyPending_) {
     tight2ReplyPending_ = true;
     writer_->writeTight2DownloadDataRequest(caps_.canCompress ? 1 : 0, 65536);
@@ -573,6 +594,10 @@ void FileTransferClient::cancelDownload()
     return;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    cancelRealVNC();
+    break;
+
   case FileTransferProtocol::Tight2:
     if (tight2ReplyPending_) {
       opState_ = OpState::DrainingCancel;
@@ -622,11 +647,22 @@ void FileTransferClient::startUpload(const std::string& path,
                                      bool overwrite, uint64_t offset)
 {
   ensureReadyForOp();
+  validateRealVNCPath(path);
   opState_ = OpState::Uploading;
   uploadReady_ = false;
   tight13SyncPending_ = false;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    if (offset) {
+      failActiveOp("RealVNC does not support resuming uploads");
+      return;
+    }
+    real.path = path;
+    real.offered = false;
+    scanRealVNCDirectory(path.substr(0, path.rfind('/')));
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2UploadStartRequest(toTight2Path(path),
@@ -670,6 +706,18 @@ void FileTransferClient::sendUploadData(const uint8_t* data, size_t len)
     return;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    if (!real.spool || real.offered)
+      throw std::logic_error("RealVNC upload is not ready");
+    if (len && fwrite(data, 1, len, real.spool.get()) != len) {
+      failActiveOp("Cannot spool RealVNC upload");
+      return;
+    }
+    real.size += len;
+    if (handler_)
+      handler_->onUploadChunkAck();
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2UploadDataRequest(data, (uint32_t)len);
@@ -712,6 +760,10 @@ void FileTransferClient::finishUpload(uint64_t modTimeSec)
     return;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    offerRealVNCUpload(modTimeSec);
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2UploadEndRequest(0, modTimeSec * 1000ULL);
@@ -747,6 +799,10 @@ void FileTransferClient::cancelUpload()
     return;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    cancelRealVNC();
+    break;
+
   case FileTransferProtocol::Tight2:
     if (tight2ReplyPending_) {
       opState_ = OpState::DrainingCancel;
@@ -787,6 +843,11 @@ void FileTransferClient::cancelUpload()
 
 void FileTransferClient::abortPendingOp()
 {
+  if (caps_.protocol == FileTransferProtocol::RealVNC) {
+    cancelRealVNC();
+    return;
+  }
+
   if (caps_.protocol == FileTransferProtocol::Tight13) {
     if (opState_ == OpState::Downloading && server_->supportsFence) {
       cancelDownload();
@@ -846,10 +907,20 @@ void FileTransferClient::abortPendingOp()
 void FileTransferClient::createDirectory(const std::string& path)
 {
   ensureReadyForOp();
+  validateRealVNCPath(path);
   opState_ = OpState::Command;
   commandKind_ = CommandKind::Mkdir;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    if (!caps_.canMkdir) {
+      failActiveOp("RealVNC File Transfer cannot create directories");
+      break;
+    }
+    real.path = path;
+    scanRealVNCDirectory(path.substr(0, path.rfind('/')));
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2MkdirRequest(toTight2Path(path));
@@ -880,9 +951,10 @@ void FileTransferClient::createDirectory(const std::string& path)
   }
 }
 
-void FileTransferClient::removeFileOrDir(const std::string& path, bool /*isDir*/)
+void FileTransferClient::removeFileOrDir(const std::string& path, bool isDir)
 {
   ensureReadyForOp();
+  validateRealVNCPath(path);
   if (!caps_.canDelete) {
     if (handler_ != nullptr)
       handler_->onCommandComplete(false, "Delete is not supported by server");
@@ -893,6 +965,12 @@ void FileTransferClient::removeFileOrDir(const std::string& path, bool /*isDir*/
   commandKind_ = CommandKind::Remove;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    real.path = path;
+    real.directory = isDir;
+    scanRealVNCDirectory(path.substr(0, path.rfind('/')));
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2RemoveRequest(toTight2Path(path));
@@ -920,6 +998,8 @@ void FileTransferClient::renameFileOrDir(const std::string& fromPath,
                                          bool /*isDir*/)
 {
   ensureReadyForOp();
+  validateRealVNCPath(fromPath);
+  validateRealVNCPath(toPath);
   if (!caps_.canRename) {
     if (handler_ != nullptr)
       handler_->onCommandComplete(false, "Rename is not supported by server");
@@ -930,6 +1010,10 @@ void FileTransferClient::renameFileOrDir(const std::string& fromPath,
   commandKind_ = CommandKind::Rename;
 
   switch (caps_.protocol) {
+  case FileTransferProtocol::RealVNC:
+    realVNCCommand("RenameFileOrFolder", fromPath, toPath);
+    break;
+
   case FileTransferProtocol::Tight2:
     tight2ReplyPending_ = true;
     writer_->writeTight2RenameRequest(toTight2Path(fromPath),

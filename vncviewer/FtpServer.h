@@ -86,6 +86,7 @@ public:
   void onDownloadComplete(bool ok, const std::string& error) override;
   void onUploadReady(bool ok, const std::string& error) override;
   void onUploadChunkAck() override;
+  void onUploadProgress() override;
   void onUploadComplete(bool ok, const std::string& error) override;
   void onCommandComplete(bool ok, const std::string& error) override;
   void onCancelComplete() override;

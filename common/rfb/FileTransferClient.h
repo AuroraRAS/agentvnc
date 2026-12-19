@@ -21,11 +21,16 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <rfb/TightCapability.h>
 #include <rfb/fileTransferTypes.h>
+
+namespace rdr { class InStream; }
 
 namespace rfb {
 
@@ -47,6 +52,7 @@ namespace rfb {
     virtual void onDownloadComplete(bool /*ok*/, const std::string& /*error*/) {}
     virtual void onUploadReady(bool /*ok*/, const std::string& /*error*/) {}
     virtual void onUploadChunkAck() {}
+    virtual void onUploadProgress() {}
     virtual void onUploadComplete(bool /*ok*/, const std::string& /*error*/) {}
     virtual void onCommandComplete(bool /*ok*/, const std::string& /*error*/) {}
     virtual void onCancelComplete() {}
@@ -66,6 +72,14 @@ namespace rfb {
     bool isSupported() const { return ready_ && caps_.protocol != FileTransferProtocol::Unsupported; }
     const FileTransferCaps& caps() const { return caps_; }
     bool isBusy() const { return opState_ != OpState::Idle; }
+
+    // Only opt in at connection time. Framed RFB changes the entire session.
+    void setAutoDetectRealVNC(bool enabled) { autoDetectRealVNC_ = enabled; }
+    bool useRealVNC() const;
+    bool needsDownloadRequests() const {
+      return caps_.protocol == FileTransferProtocol::Tight2 ||
+             caps_.protocol == FileTransferProtocol::RealVNC;
+    }
 
     void probeUltraVnc();
 
@@ -92,6 +106,10 @@ namespace rfb {
     void onSupportedMessages(const uint8_t client2server[32],
                              const uint8_t server2client[32]);
     void onServerInit();
+    void onRealVNCEnabled(bool enabled);
+    void onRealVNCLegacyEnabled(bool enabled);
+    void onRealVNCLegacyMessage(rdr::InStream* input);
+    void onRealVNCMessage(const std::string& name, rdr::InStream* input);
     void onFenceReply();
     void onTight13CancelFenceReply();
 
@@ -149,6 +167,7 @@ namespace rfb {
     };
 
     void ensureReadyForOp();
+    void validateRealVNCPath(const std::string& path, bool root = false);
     void failActiveOp(const std::string& error);
     void finishTight2DrainingCancel(bool remoteClosedHandle);
     void handleUltraDirPacket(uint16_t contentParam,
@@ -168,6 +187,7 @@ namespace rfb {
     CMsgWriter* writer_;
     FileTransferHandler* handler_;
     FileTransferProtocol preferredProtocol_;
+    bool autoDetectRealVNC_ = false;
 
     FileTransferCaps caps_;
     bool ready_;
@@ -189,6 +209,53 @@ namespace rfb {
     bool uploadReady_;
     int tight13StaleListReplies_;
     std::string tight13ExpectedMkdirBase_;
+
+    // RealVNC File Manager (Fops v3). Listings and commands lack IDs.
+    struct RealVNCState {
+      bool enabled = false;
+      bool offered = false;
+      bool directory = false;
+      uint64_t id = 0;
+      uint64_t size = 0;
+      uint64_t position = 0;
+      uint64_t requested = 0;
+      std::string path;
+      std::string pending;
+      std::unique_ptr<FILE, int (*)(FILE*)> spool{nullptr, fclose};
+    } real;
+
+    // Legacy FileTransfer shares are pushed by the sender. There is
+    // no operation to enumerate arbitrary directories on the peer.
+    struct LegacyShare {
+      bool complete = false;
+      std::vector<FileEntry> files;
+    };
+    struct LegacyState {
+      bool enabled = false;
+      bool requested = false;
+      uint32_t share = 0;
+      uint32_t stream = 0;
+      uint32_t sequence = 0;
+      uint64_t modTime = 0;
+      std::map<uint32_t, LegacyShare> shares;
+    } legacy;
+
+    void startRealVNC();
+    void realVNCReady(bool legacyMode);
+    void prepareRealVNCUpload();
+    void startLegacyDownload(const std::string& path);
+    void sendLegacyData(uint64_t end);
+    void cancelLegacyTransfer();
+    void releaseLegacyShare(uint32_t id);
+    void scanRealVNCDirectory(const std::string& path);
+    void realVNCListResult(rdr::InStream* input);
+    void startRealVNCDownload(const std::string& path, uint64_t offset);
+    void requestRealVNCData();
+    void offerRealVNCUpload(uint64_t modTimeSec);
+    void sendRealVNCChunks(uint64_t end);
+    void realVNCCommand(const char* name, const std::string& path,
+                        const std::string& other = "");
+    void cancelRealVNC();
 
     // UltraVNC tracking
     bool ultraProbeSent_;

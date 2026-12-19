@@ -54,7 +54,7 @@ namespace rfb {
     bool operator==(const PixelFormat& other) const;
     bool operator!=(const PixelFormat& other) const;
 
-    void read(rdr::InStream* is);
+    void read(rdr::InStream* is, bool padded = true);
     void write(rdr::OutStream* os) const;
 
     bool is888(void) const;

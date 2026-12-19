@@ -1260,3 +1260,487 @@ TEST(FileTransferUnit, Tight2PersistentZlibStreamAndFlags)
   EXPECT_EQ(ftHandler.cancelCompleteCount, cancelBefore + 2);
   EXPECT_FALSE(conn.fileTransferClient().isBusy());
 }
+
+namespace {
+
+using Bytes = std::vector<uint8_t>;
+
+void appendString(Bytes* data, const std::string& value, bool shortLength = false)
+{
+  if (shortLength)
+    appendU8(data, value.size());
+  else
+    appendU32BE(data, value.size());
+  data->insert(data->end(), value.begin(), value.end());
+}
+
+Bytes frame(uint16_t type, const Bytes& payload)
+{
+  Bytes result;
+  appendU16BE(&result, 0x8000 | (payload.size() + 2));
+  appendU16BE(&result, type);
+  result.insert(result.end(), payload.begin(), payload.end());
+  return result;
+}
+
+Bytes fops(const std::string& name, const Bytes& payload, bool client = false)
+{
+  Bytes data;
+  appendString(&data, client ? "SFops" : "CFops", true);
+  appendString(&data, name, true);
+  data.insert(data.end(), payload.begin(), payload.end());
+  return frame(18, data);
+}
+
+void appendEntry(Bytes* data, const std::string& name, uint64_t size)
+{
+  appendString(data, name);
+  appendU64BE(data, size);
+  appendU64BE(data, 116444736100000000ULL);
+  appendU64BE(data, 0);
+  appendU64BE(data, 0);
+  appendU32BE(data, 0);
+  data->insert(data->end(), {1, 4, 'U', 'N', 'I', 'X', 0, 2, 0x81, 0xed});
+}
+
+class RealVNC : public testing::Test {
+protected:
+  ChunkedInStream input;
+  rdr::MemOutStream output;
+  RecordingFTHandler handler;
+  TestCConnection conn;
+  rfb::FileTransferClient& ft = conn.fileTransferClient();
+
+  void receive(const Bytes& bytes)
+  {
+    input.setBuffer(bytes);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      input.expose(1);
+      while (conn.processMsg()) {}
+    }
+    ASSERT_EQ(input.pos(), bytes.size());
+  }
+
+  Bytes sent()
+  {
+    Bytes bytes(output.data(), output.data() + output.length());
+    output.clear();
+    return bytes;
+  }
+
+  void SetUp() override { initialise(true, false); }
+
+  void initialise(bool manager, bool legacy)
+  {
+    // Match the viewer launched by the agent with --ftp and no override.
+    ft.setAutoDetectRealVNC(true);
+    ft.setHandler(&handler);
+    conn.setStreams(&input, &output);
+    conn.initialiseProtocol();
+    std::string version = "RFB 005.000\n";
+    receive(Bytes(version.begin(), version.end()));
+    version = "RFB 004.001\n";
+    EXPECT_EQ(sent(), Bytes(version.begin(), version.end()));
+    receive({1, 1, 0, 0, 0, 0});
+    EXPECT_EQ(sent(), (Bytes{1, 0x80, 9, 0, 17, 5, 'C', 'F', 'o', 'p', 's',
+                             1, 0x80, 16, 0, 17, 12, 'F', 'i', 'l', 'e', 'T',
+                             'r', 'a', 'n', 's', 'f', 'e', 'r', 1,
+                             0x80, 3, 0, 16, 0}));
+    if (legacy)
+      receive(frame(17, {12, 'F', 'i', 'l', 'e', 'T', 'r', 'a', 'n', 's',
+                          'f', 'e', 'r', 1}));
+    if (manager)
+      receive(frame(17, {5, 'S', 'F', 'o', 'p', 's', 1}));
+    EXPECT_FALSE(ft.isSupported());
+    EXPECT_EQ(output.length(), 0u);
+    receive(frame(16, {0, 2, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255,
+                       16, 8, 0, 0, 0, 0, 4, 't', 'e', 's', 't'}));
+    Bytes bytes = sent();
+    if (!manager)
+      return;
+    Bytes init = fops("ClientInit", {3}, true);
+    ASSERT_GE(bytes.size(), init.size());
+    EXPECT_TRUE(std::equal(init.begin(), init.end(), bytes.begin()));
+    EXPECT_FALSE(ft.isSupported());
+  }
+
+  void ready()
+  {
+    receive(fops("ServerInit", {3, '/', 1, 0, 0, 0, 1, 'x',
+                                 0, 0, 0, 0, 0, 0, 0, 0}));
+    ASSERT_TRUE(ft.isSupported());
+    EXPECT_EQ(handler.readyCount, 1);
+    EXPECT_EQ(handler.lastCaps.protocol, rfb::FileTransferProtocol::RealVNC);
+    EXPECT_FALSE(handler.lastCaps.canResumeDownload);
+    EXPECT_FALSE(handler.lastCaps.canResumeUpload);
+  }
+};
+
+Bytes transfer(uint32_t code, const Bytes& payload)
+{
+  Bytes data;
+  appendString(&data, "FileTransfer", true);
+  appendU32BE(&data, code);
+  data.insert(data.end(), payload.begin(), payload.end());
+  return frame(18, data);
+}
+
+class LegacyRealVNC : public RealVNC {
+protected:
+  void SetUp() override
+  {
+    initialise(false, true);
+    ASSERT_TRUE(ft.isSupported());
+    ASSERT_TRUE(handler.lastCaps.realVNCLegacy);
+    EXPECT_FALSE(handler.lastCaps.canMkdir);
+    EXPECT_FALSE(handler.lastCaps.canRename);
+    EXPECT_FALSE(handler.lastCaps.canDelete);
+  }
+
+  void offer(uint64_t size = 3)
+  {
+    receive(transfer(1, {0, 0, 0, 42, 0, 0, 0, 0, 1}));
+    EXPECT_EQ(sent(), transfer(2, {0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0}));
+    Bytes files{0, 0, 0, 42, 0, 0, 0, 1};
+    appendString(&files, "x");
+    appendU64BE(&files, size);
+    files.resize(files.size() + 28);
+    appendU32BE(&files, 1);
+    appendString(&files, "UNIX", true);
+    files.insert(files.end(), {0, 0, 0, 2, 0x81, 0xed});
+    receive(transfer(3, files));
+    receive(transfer(3, {0, 0, 0, 42, 0, 0, 0, 0}));
+  }
+};
+
+TEST_F(LegacyRealVNC, ListsAndReceivesOfferedFilesOnly)
+{
+  ft.listDirectory("/");
+  EXPECT_TRUE(handler.lastListOk);
+  EXPECT_TRUE(handler.lastEntries.empty());
+  ft.listDirectory("/C:");
+  EXPECT_FALSE(handler.lastListOk);
+  ft.startDownload("/other", 0);
+  EXPECT_FALSE(handler.lastDownloadStartedOk);
+  EXPECT_TRUE(sent().empty());
+  offer();
+  ft.listDirectory("/");
+  ASSERT_EQ(handler.lastEntries.size(), 1u);
+  EXPECT_EQ(handler.lastEntries[0].name, "x");
+  EXPECT_TRUE(handler.lastEntries[0].isExecutable);
+  ft.startDownload("/x", 0);
+  Bytes request{0, 0, 0, 1, 'x', 0, 0, 0, 42, 0, 0, 0, 1};
+  appendU64BE(&request, 4);
+  appendU64BE(&request, 0);
+  appendU64BE(&request, UINT64_MAX);
+  request.push_back(0);
+  EXPECT_EQ(sent(), transfer(4, request));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 3, 7, 0, 5}));
+  EXPECT_EQ(handler.downloadedBytes, (Bytes{7, 0, 5}));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 0}));
+  EXPECT_TRUE(handler.lastDownloadCompleteOk);
+  EXPECT_EQ(sent(), transfer(9, {0, 0, 0, 42}));
+  ft.listDirectory("/");
+  EXPECT_TRUE(handler.lastEntries.empty());
+}
+
+TEST_F(LegacyRealVNC, LastWindowIncludesEndOfFile)
+{
+  offer(65537);
+  ft.startDownload("/x", 0);
+  sent();
+  Bytes data{0, 0, 0, 42, 0, 0, 0, 1, 0x40, 0};
+  data.resize(data.size() + 16384);
+  for (int i = 0; i < 4; ++i)
+    receive(transfer(6, data));
+  ft.requestMoreDownloadData();
+  Bytes renew{0, 0, 0, 42, 0, 0, 0, 1};
+  appendU64BE(&renew, 65538);
+  EXPECT_EQ(sent(), transfer(5, renew));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 1, 1}));
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 0}));
+  EXPECT_TRUE(handler.lastDownloadCompleteOk);
+}
+
+TEST_F(LegacyRealVNC, RejectsTruncatedDownloadsAndStaleStreams)
+{
+  offer();
+  ft.startDownload("/x", 0);
+  ft.cancelDownload();
+  ft.startDownload("/x", 0);
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 1, 0, 3, 1, 2, 3}));
+  EXPECT_TRUE(handler.downloadedBytes.empty());
+  receive(transfer(6, {0, 0, 0, 42, 0, 0, 0, 2, 0, 0}));
+  EXPECT_FALSE(handler.lastDownloadCompleteOk);
+  EXPECT_FALSE(ft.isBusy());
+}
+
+TEST_F(LegacyRealVNC, UploadUsesSlidingWindowAndWaitsForRelease)
+{
+  ft.startUpload("/dir/x", true, 0);
+  EXPECT_FALSE(handler.lastUploadReadyOk);
+  ft.startUpload("/x", true, 0);
+  ASSERT_TRUE(handler.lastUploadReadyOk);
+  Bytes data{4, 0, 7};
+  ft.sendUploadData(data.data(), data.size());
+  ft.finishUpload(123);
+  EXPECT_EQ(sent(), transfer(1, {0, 0, 0, 1, 0, 0, 0, 0, 1}));
+  receive(transfer(2, {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}));
+  Bytes manifest{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 'x'};
+  appendU64BE(&manifest, 3);
+  for (int i = 0; i < 3; i++)
+    appendU64BE(&manifest, 116444737230000000ULL);
+  appendU64BE(&manifest, 0);
+  Bytes expected = transfer(3, manifest);
+  Bytes end = transfer(3, {0, 0, 0, 1, 0, 0, 0, 0});
+  expected.insert(expected.end(), end.begin(), end.end());
+  EXPECT_EQ(sent(), expected);
+  Bytes request{0, 0, 0, 1, 'x', 0, 0, 0, 1, 0, 0, 0, 8};
+  appendU64BE(&request, 2);
+  appendU64BE(&request, 0);
+  appendU64BE(&request, UINT64_MAX);
+  request.push_back(1);
+  receive(transfer(4, request));
+  EXPECT_EQ(sent(), transfer(6, {0, 0, 0, 1, 0, 0, 0, 8, 0, 2, 4, 0}));
+  receive(transfer(5, {0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 3}));
+  expected = transfer(6, {0, 0, 0, 1, 0, 0, 0, 8, 0, 1, 7});
+  end = transfer(6, {0, 0, 0, 1, 0, 0, 0, 8, 0, 0});
+  expected.insert(expected.end(), end.begin(), end.end());
+  EXPECT_EQ(sent(), expected);
+  EXPECT_EQ(handler.uploadCompleteCount, 0);
+  receive(transfer(9, {0, 0, 0, 1}));
+  EXPECT_TRUE(handler.lastUploadCompleteOk);
+  EXPECT_FALSE(ft.isBusy());
+}
+
+TEST_F(RealVNC, FramedZRLEOmitsLength)
+{
+  receive(frame(4, {}));
+  Bytes rect{0, 0, 0, 0, 0, 1, 0, 1};
+  uint8_t solid[] = {1, 1, 2, 3};
+  Bytes compressed = compressZSync(solid, sizeof(solid));
+  rect.insert(rect.end(), compressed.begin(), compressed.end());
+  receive(frame(0x8010, rect));
+  receive(frame(5, {}));
+}
+
+TEST(FileTransferUnit, RealVNCVersionSelection)
+{
+  using Protocol = rfb::FileTransferProtocol;
+  const Protocol automatic = Protocol::Unsupported;
+  struct {
+    const char* banner;
+    bool autoDetect;
+    Protocol preferred;
+    const char* expected;
+  } cases[] = {
+    {"005.000", true, automatic, "004.001"},
+    {"004.001", true, automatic, "004.001"},
+    {"005.000", false, automatic, "003.008"},
+    {"003.008", true, automatic, "003.008"},
+    {"005.001", true, automatic, "003.008"},
+    {"005.000", true, Protocol::Tight2, "003.008"},
+    {"005.000", true, Protocol::Tight13, "003.008"},
+    {"005.000", true, Protocol::Ultra, "003.008"},
+    {"005.001", false, Protocol::RealVNC, "004.001"},
+    {"003.008", false, Protocol::RealVNC, "003.008"},
+  };
+  for (const auto& test : cases) {
+    std::string version = std::string("RFB ") + test.banner + "\n";
+    rdr::MemInStream in((const uint8_t*)version.data(), version.size());
+    rdr::MemOutStream out;
+    TestCConnection conn;
+    conn.fileTransferClient().setAutoDetectRealVNC(test.autoDetect);
+    conn.fileTransferClient().setPreferredProtocol(test.preferred);
+    conn.setStreams(&in, &out);
+    conn.initialiseProtocol();
+    ASSERT_TRUE(conn.processMsg());
+    EXPECT_EQ(std::string((const char*)out.data(), out.length()),
+              std::string("RFB ") + test.expected + "\n");
+  }
+}
+
+TEST_F(RealVNC, RejectsOlderFileManagerAndIgnoresUnknownExtensions)
+{
+  receive(frame(18, {1, 'X', 42}));
+  receive(fops("ServerInit", {2}));
+  EXPECT_FALSE(ft.isSupported());
+  EXPECT_FALSE(ft.isBusy());
+  EXPECT_EQ(handler.readyCount, 0);
+}
+
+TEST_F(RealVNC, FragmentsInterleavedWithFramebufferAndSync)
+{
+  ready();
+  ft.listDirectory("/abc");
+  EXPECT_EQ(sent(), fops("DirScan", {0, 0, 0, 3, 'a', 'b', 'c', 1, 1}, true));
+  receive(frame(4, {}));
+  sent();
+  receive(frame(0x8000, {0, 0, 0, 0, 0, 1, 0, 1, 12, 34, 56, 0}));
+  receive(frame(20, {1, 2, 3, 4, 0}));
+  EXPECT_EQ(sent(), frame(20, {1, 2, 3, 4, 1}));
+  Bytes entries{0, 0, 0, 2};
+  appendEntry(&entries, "café", 0x100000002ULL);
+  appendEntry(&entries, "../bad", 0);
+  entries.insert(entries.end(), {0, 0});
+  Bytes reply = fops("DirScanResult", entries);
+  Bytes first(reply.begin(), reply.begin() + 13);
+  first[0] = 0;
+  first[1] = 11;
+  receive(first);
+  EXPECT_EQ(handler.listCount, 0);
+  Bytes second;
+  appendU16BE(&second, 0x8000 | (reply.size() - 13));
+  second.insert(second.end(), reply.begin() + 13, reply.end());
+  receive(second);
+  receive(frame(5, {}));
+  ASSERT_EQ(handler.lastEntries.size(), 1u);
+  EXPECT_EQ(handler.lastEntries[0].name, "café");
+  EXPECT_EQ(handler.lastEntries[0].size, 0x100000002ULL);
+  EXPECT_EQ(handler.lastEntries[0].mtime, 10);
+  EXPECT_TRUE(handler.lastEntries[0].isExecutable);
+}
+
+TEST_F(RealVNC, RejectsImpossibleListBeforeAllocation)
+{
+  ready();
+  ft.listDirectory("/");
+  EXPECT_THROW(receive(fops("DirScanResult", {0xff, 0xff, 0xff, 0xff})),
+               rfb::protocol_error);
+}
+
+TEST_F(RealVNC, DownloadCancellationAndLateData)
+{
+  ready();
+  ft.startDownload("/one", 0);
+  ft.cancelDownload();
+  EXPECT_EQ(handler.cancelCompleteCount, 1);
+  ft.startDownload("/two", 0);
+  sent();
+  receive(fops("DataChunk", {0, 0, 0, 0, 0, 0, 0, 1}));
+  EXPECT_TRUE(handler.downloadedBytes.empty());
+  Bytes id{0, 0, 0, 0, 0, 0, 0, 2};
+  Bytes result = id;
+  appendString(&result, "two");
+  appendString(&result, "");
+  appendEntry(&result, "two", 3);
+  result.insert(result.end(), {0, 0});
+  receive(fops("DownloadFileResult", result));
+  ASSERT_TRUE(handler.lastDownloadStartedOk);
+  EXPECT_EQ(handler.lastDownloadTotal, 3u);
+  ft.requestMoreDownloadData();
+  ft.requestMoreDownloadData();
+  Bytes request = id;
+  appendU64BE(&request, 3);
+  EXPECT_EQ(sent(), fops("DataReq", request, true));
+  Bytes data = id;
+  appendU64BE(&data, 0);
+  appendU32BE(&data, 3);
+  data.insert(data.end(), {1, 0, 2});
+  receive(fops("DataChunk", data));
+  EXPECT_EQ(sent(), fops("Complete", id, true));
+  EXPECT_EQ(handler.downloadedBytes, (Bytes{1, 0, 2}));
+  EXPECT_TRUE(handler.lastDownloadCompleteOk);
+  EXPECT_FALSE(ft.isBusy());
+}
+
+TEST_F(RealVNC, UploadWaitsForReceiverAndCompletion)
+{
+  ready();
+  ft.startUpload("/file", true, 0);
+  receive(fops("DirScanResult", {0, 0, 0, 0, 0, 0}));
+  ASSERT_TRUE(handler.lastUploadReadyOk);
+  sent();
+  Bytes data{4, 0, 5};
+  ft.sendUploadData(data.data(), data.size());
+  EXPECT_EQ(handler.uploadAckCount, 1);
+  EXPECT_TRUE(sent().empty());
+  ft.finishUpload(123);
+  Bytes offer = sent();
+  ASSERT_GT(offer.size(), 20u);
+  EXPECT_EQ(std::string(offer.begin() + 11, offer.begin() + 21), "UploadFile");
+  Bytes id{0, 0, 0, 0, 0, 0, 0, 1};
+  Bytes request = id;
+  appendU64BE(&request, 3);
+  receive(fops("DataReq", request));
+  Bytes chunk = id;
+  appendU64BE(&chunk, 0);
+  appendU32BE(&chunk, 3);
+  chunk.insert(chunk.end(), data.begin(), data.end());
+  EXPECT_EQ(sent(), fops("DataChunk", chunk, true));
+  EXPECT_EQ(handler.uploadCompleteCount, 0);
+  receive(fops("Complete", id));
+  EXPECT_TRUE(handler.lastUploadCompleteOk);
+  EXPECT_FALSE(ft.isBusy());
+}
+
+TEST_F(RealVNC, InvalidPathAndDuplicateNameDoNotCreateFiles)
+{
+  ready();
+  EXPECT_THROW(ft.createDirectory("/../bad"), std::invalid_argument);
+  EXPECT_THROW(ft.renameFileOrDir("/a", "/a\\b", false), std::invalid_argument);
+  EXPECT_FALSE(ft.isBusy());
+  EXPECT_TRUE(sent().empty());
+  ft.startUpload("/exists", true, 0);
+  sent();
+  Bytes entries{0, 0, 0, 1};
+  appendEntry(&entries, "exists", 0);
+  entries.insert(entries.end(), {0, 0});
+  receive(fops("DirScanResult", entries));
+  EXPECT_EQ(handler.uploadReadyCount, 1);
+  EXPECT_FALSE(handler.lastUploadReadyOk);
+  EXPECT_FALSE(ft.isBusy());
+  EXPECT_TRUE(sent().empty());
+}
+
+TEST_F(RealVNC, RejectsOversizedUploadRequest)
+{
+  ready();
+  ft.startUpload("/new", true, 0);
+  receive(fops("DirScanResult", {0, 0, 0, 0, 0, 0}));
+  ft.finishUpload(0);
+  Bytes request;
+  appendU64BE(&request, 1);
+  appendU64BE(&request, 1);
+  EXPECT_THROW(receive(fops("DataReq", request)), rfb::protocol_error);
+  EXPECT_EQ(handler.uploadCompleteCount, 0);
+  ft.cancelUpload();
+  EXPECT_EQ(handler.cancelCompleteCount, 1);
+  EXPECT_FALSE(ft.isBusy());
+}
+
+TEST_F(RealVNC, TruncatedExtensionCannotConsumeNextFrame)
+{
+  Bytes data = frame(18, {5, 'C'});
+  Bytes next = frame(2, {});
+  data.insert(data.end(), next.begin(), next.end());
+  input.setBuffer(data);
+  input.exposeAll();
+  EXPECT_THROW(conn.processMsg(), rfb::protocol_error);
+  EXPECT_EQ(input.avail(), next.size());
+}
+
+TEST_F(RealVNC, DrainsUntaggedRepliesAndReportsServerErrors)
+{
+  ready();
+  ft.listDirectory("/");
+  ft.abortPendingOp();
+  EXPECT_TRUE(ft.isBusy());
+  receive(fops("DirScanResult", {0, 0, 0, 0, 0, 0}));
+  EXPECT_EQ(handler.listCount, 0);
+  EXPECT_EQ(handler.cancelCompleteCount, 1);
+  ft.createDirectory("/sub");
+  sent();
+  receive(fops("DirScanResult", {0, 0, 0, 0, 0, 0}));
+  EXPECT_EQ(sent(), fops("CreateFolder", {0, 0, 0, 0, 0, 0, 0, 3, 's', 'u', 'b'}, true));
+  receive(fops("CreateFolderResult", {0, 3, 'E', 'R', 'R'}));
+  EXPECT_FALSE(handler.lastCmdOk);
+  EXPECT_EQ(handler.lastCmdErr, "ERR");
+  ft.renameFileOrDir("/a", "/b", false);
+  receive(fops("RenameFileOrFolderResult", {0, 0}));
+  EXPECT_TRUE(handler.lastCmdOk);
+  receive(frame(17, {5, 'S', 'F', 'o', 'p', 's', 0}));
+  EXPECT_FALSE(ft.isSupported());
+}
+
+} // namespace

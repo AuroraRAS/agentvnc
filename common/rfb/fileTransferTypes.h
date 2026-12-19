@@ -29,7 +29,8 @@ namespace rfb {
     Unsupported,
     Tight13,
     Tight2,
-    Ultra
+    Ultra,
+    RealVNC
   };
 
   struct FileEntry {
@@ -53,6 +54,7 @@ namespace rfb {
     bool canDelete;
     bool canRename;
     bool canCompress;
+    bool realVNCLegacy = false;
     int ultraVersion;
     uint32_t ultraBlockSize;
     bool ultraUnicode;

@@ -207,8 +207,22 @@ ephemeral port automatically). Default is 2121.
 .TP
 .B \-FtpProtocol \fIprotocol\fP
 Force a specific RFB file transfer protocol instead of automatic negotiation.
-Valid values are \fBAuto\fP, \fBTight2\fP, \fBTight13\fP, and \fBUltra\fP.
-Default is \fBAuto\fP.
+Valid values are \fBAuto\fP, \fBTight2\fP, \fBTight13\fP, \fBUltra\fP,
+and \fBRealVNC\fP. Default is \fBAuto\fP.
+.IP
+With \fB\-FtpServer\fP enabled before connecting, \fBAuto\fP negotiates
+RFB 4.1 on servers advertising RFB 4.1 or 5.0. Use
+\fB\-FtpProtocol RealVNC\fP to request RFB 4.1 on newer banners as well.
+.IP
+With legacy RealVNC File Transfer, the FTP root lists individual files
+offered by the server. Uploads to the root go to the server's chosen
+destination. Remote directory browsing and file management are unavailable.
+.IP
+RealVNC File Manager (Fops version 3) supports listing, downloading, uploading new files, creating
+directories, renaming and deleting. Uploads are staged in a temporary
+file on the viewer computer because the server requires the size in advance.
+Existing destinations are rejected for uploads. Resume and append to
+existing files are unavailable.
 .
 .TP
 .B \-FtpServer

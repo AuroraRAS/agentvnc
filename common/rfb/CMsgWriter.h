@@ -29,6 +29,8 @@
 
 #include <stdint.h>
 
+#include <rdr/MemOutStream.h>
+
 namespace core {
   struct Point;
   struct Rect;
@@ -50,6 +52,9 @@ namespace rfb {
     virtual ~CMsgWriter();
 
     void writeClientInit(bool shared);
+    void writeRealVNCSync(uint32_t id);
+    void writeRealVNCFileMessage(const char* name, const uint8_t* data,
+                                 size_t length);
 
     void writeSetPixelFormat(const PixelFormat& pf);
     void writeSetEncodings(const std::list<uint32_t> encodings);
@@ -127,6 +132,8 @@ namespace rfb {
 
     ServerParams* server;
     rdr::OutStream* os;
+    rdr::OutStream* transport;
+    rdr::MemOutStream frame;
   };
 }
 #endif

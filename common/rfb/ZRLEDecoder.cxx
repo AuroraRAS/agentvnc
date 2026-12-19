@@ -80,9 +80,18 @@ ZRLEDecoder::~ZRLEDecoder()
 }
 
 bool ZRLEDecoder::readRect(const core::Rect& /*r*/, rdr::InStream* is,
-                           const ServerParams& /*server*/,
+                           const ServerParams& server,
                            rdr::OutStream* os)
 {
+  // A framed RFB 4.1 rectangle ends at the message boundary and
+  // carries no separate compressed-length field.
+  if (server.isVersion(4, 1)) {
+    size_t length = is->avail();
+    os->writeU32(length);
+    os->copyBytes(is, length);
+    return true;
+  }
+
   uint32_t len;
 
   if (!is->hasData(4))

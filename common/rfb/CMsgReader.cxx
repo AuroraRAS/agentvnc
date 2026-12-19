@@ -258,7 +258,9 @@ bool CMsgReader::readServerInit()
   int width, height;
   uint32_t len;
 
-  if (!is->hasData(2 + 2 + 16 + 4))
+  // RFB 4.1 omits the three padding bytes in ServerInit only.
+  bool padded = !handler->server.isVersion(4, 1);
+  if (!is->hasData(2 + 2 + (padded ? 16 : 13) + 4))
     return false;
 
   is->setRestorePoint();
@@ -267,7 +269,7 @@ bool CMsgReader::readServerInit()
   height = is->readU16();
 
   PixelFormat pf;
-  pf.read(is);
+  pf.read(is, padded);
 
   len = is->readU32();
   if (!is->hasDataOrRestore(len))
@@ -666,6 +668,9 @@ bool CMsgReader::readServerCutText()
   is->skip(3);
   uint32_t len = is->readU32();
 
+  if (handler->server.isVersion(4, 1) && len > is->avail())
+    throw protocol_error("Invalid RealVNC clipboard length");
+
   if (len & 0x80000000) {
     int32_t slen = len;
     slen = -slen;
@@ -691,7 +696,11 @@ bool CMsgReader::readServerCutText()
   std::vector<char> ca(len);
   is->readBytes((uint8_t*)ca.data(), len);
 
-  std::string utf8(core::latin1ToUTF8(ca.data(), ca.size()));
+  std::string utf8;
+  if (handler->server.isVersion(4, 1) && core::isValidUTF8(ca.data(), len))
+    utf8.assign(ca.begin(), ca.end());
+  else
+    utf8 = core::latin1ToUTF8(ca.data(), ca.size());
   std::string filtered(core::convertLF(utf8.data(), utf8.size()));
 
   handler->serverCutText(filtered.c_str());
