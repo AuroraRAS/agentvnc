@@ -24,6 +24,8 @@
 #include <stdio.h>
 #include <assert.h>
 
+#include <algorithm>
+
 #include <core/Rect.h>
 #include <core/string.h>
 
@@ -44,7 +46,7 @@
 using namespace rfb;
 
 CMsgWriter::CMsgWriter(ServerParams* server_, rdr::OutStream* os_)
-  : server(server_), os(os_)
+  : server(server_), os(os_), transport(os_)
 {
 }
 
@@ -54,6 +56,14 @@ CMsgWriter::~CMsgWriter()
 
 void CMsgWriter::writeClientInit(bool shared)
 {
+  if (server->isVersion(4, 1)) {
+    startMsg(rfb4EnableExtension);
+    os->writeU8(5);
+    os->writeBytes((const uint8_t*)"CFops", 5);
+    os->writeU8(1);
+    endMsg();
+    startMsg(rfb4Init);
+  }
   os->writeU8(shared);
   endMsg();
 }
@@ -108,11 +118,16 @@ void CMsgWriter::writeFramebufferUpdateRequest(const core::Rect& r,
                                                bool incremental)
 {
   startMsg(msgTypeFramebufferUpdateRequest);
-  os->writeU8(incremental);
+  if (!server->isVersion(4, 1))
+    os->writeU8(incremental);
   os->writeU16(r.tl.x);
   os->writeU16(r.tl.y);
   os->writeU16(r.width());
   os->writeU16(r.height());
+  if (server->isVersion(4, 1)) {
+    os->writeU8(incremental);
+    os->pad(1);
+  }
   endMsg();
 }
 
@@ -228,12 +243,12 @@ void CMsgWriter::writeClientCutText(const char* str)
   if (strchr(str, '\r') != nullptr)
     throw std::invalid_argument("Invalid carriage return in clipboard data");
 
-  std::string latin1(core::utf8ToLatin1(str));
+  std::string text = server->isVersion(4, 1) ? str : core::utf8ToLatin1(str);
 
   startMsg(msgTypeClientCutText);
   os->pad(3);
-  os->writeU32(latin1.size());
-  os->writeBytes((const uint8_t*)latin1.data(), latin1.size());
+  os->writeU32(text.size());
+  os->writeBytes((const uint8_t*)text.data(), text.size());
   endMsg();
 }
 
@@ -597,10 +612,51 @@ void CMsgWriter::writeUltraFileTransfer(uint8_t contentType,
 
 void CMsgWriter::startMsg(int type)
 {
-  os->writeU8(type);
+  if (server->isVersion(4, 1)) {
+    frame.clear();
+    os = &frame;
+    os->writeU16(type);
+  } else {
+    os->writeU8(type);
+  }
 }
 
 void CMsgWriter::endMsg()
 {
+  if (os == &frame) {
+    os = transport;
+    // The high bit marks the last fragment of a logical message.
+    size_t offset = 0;
+    while (offset < frame.length()) {
+      size_t len = std::min<size_t>(16382, frame.length() - offset);
+      os->writeU16(len | (offset + len == frame.length() ? 0x8000 : 0));
+      os->writeBytes(frame.data() + offset, len);
+      offset += len;
+    }
+  }
   os->flush();
+}
+
+void CMsgWriter::writeRealVNCSync(uint32_t id)
+{
+  startMsg(rfb4Sync);
+  os->writeU32(id);
+  os->writeU8(1);
+  endMsg();
+}
+
+void CMsgWriter::writeRealVNCFileMessage(const char* name, const uint8_t* data,
+                                         size_t length)
+{
+  if (!server->isVersion(4, 1) || strlen(name) > 255)
+    throw std::logic_error("Invalid RealVNC extension message");
+
+  startMsg(rfb4Extension);
+  os->writeU8(5);
+  os->writeBytes((const uint8_t*)"SFops", 5);
+  os->writeU8(strlen(name));
+  os->writeBytes((const uint8_t*)name, strlen(name));
+  if (length)
+    os->writeBytes(data, length);
+  endMsg();
 }

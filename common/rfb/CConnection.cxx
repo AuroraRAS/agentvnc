@@ -167,6 +167,10 @@ void CConnection::initialiseProtocol()
 
 bool CConnection::processMsg()
 {
+  if (server.isVersion(4, 1) &&
+      (state_ == RFBSTATE_INITIALISATION || state_ == RFBSTATE_NORMAL))
+    return processRealVNCMsg();
+
   switch (state_) {
 
   case RFBSTATE_PROTOCOL_VERSION: return processVersionMsg();        break;
@@ -211,7 +215,7 @@ bool CConnection::processVersionMsg()
   vlog.info(_("Server supports RFB protocol version %d.%d"),
             server.majorVersion, server.minorVersion);
 
-  // The only official RFB protocol versions are currently 3.3, 3.7 and 3.8
+  // File Manager needs framed RFB from the start of the session.
   if (server.beforeVersion(3,3)) {
     vlog.error(_("Server gave unsupported RFB protocol version %d.%d"),
                server.majorVersion, server.minorVersion);
@@ -221,6 +225,8 @@ bool CConnection::processVersionMsg()
       server.majorVersion, server.minorVersion));
   } else if (server.beforeVersion(3,7)) {
     server.setVersion(3,3);
+  } else if (supportsFileTransfer && fileTransfer.useRealVNC()) {
+    server.setVersion(4, 1);
   } else if (server.afterVersion(3,8)) {
     server.setVersion(3,8);
   }
@@ -294,6 +300,8 @@ bool CConnection::processSecurityTypesMsg()
       vlog.debug("Server offers security type %s(%d)",
                  secTypeName(serverSecType), serverSecType);
 
+      if (server.isVersion(4, 1) && serverSecType == secTypeTight)
+        continue;
       if (serverSecType == secTypeTight)
         serverOffersTight = true;
 
@@ -1154,6 +1162,18 @@ void CConnection::requestNewUpdate()
 void CConnection::updateEncodings()
 {
   std::list<uint32_t> encodings;
+
+  if (server.isVersion(4, 1)) {
+    // Only request encodings understood by both dialects. In particular,
+    // RFB 4.1 has its own update boundaries and synchronisation messages.
+    encodings = {encodingZRLE, encodingHextile, encodingRaw, encodingCopyRect};
+    if (supportsLocalCursor)
+      encodings.push_back(pseudoEncodingCursor);
+    if (supportsDesktopResize)
+      encodings.push_back(pseudoEncodingDesktopSize);
+    writer()->writeSetEncodings(encodings);
+    return;
+  }
 
   if (supportsLocalCursor) {
     encodings.push_back(pseudoEncodingCursorWithAlpha);

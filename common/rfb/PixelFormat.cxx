@@ -157,7 +157,7 @@ bool PixelFormat::operator!=(const PixelFormat& other) const
   return !(*this == other);
 }
 
-void PixelFormat::read(rdr::InStream* is)
+void PixelFormat::read(rdr::InStream* is, bool padded)
 {
   bpp = is->readU8();
   depth = is->readU8();
@@ -169,7 +169,8 @@ void PixelFormat::read(rdr::InStream* is)
   redShift = is->readU8();
   greenShift = is->readU8();
   blueShift = is->readU8();
-  is->skip(3);
+  if (padded)
+    is->skip(3);
 
   // We have no real support for colour maps. If the client
   // wants one, then we force a 8-bit true colour format and

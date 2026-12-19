@@ -29,7 +29,8 @@ namespace rfb {
     Unsupported,
     Tight13,
     Tight2,
-    Ultra
+    Ultra,
+    RealVNC
   };
 
   struct FileEntry {

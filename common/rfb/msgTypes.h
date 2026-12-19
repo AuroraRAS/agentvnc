@@ -19,6 +19,15 @@
 #define __RFB_MSGTYPES_H__
 
 namespace rfb {
+  // RealVNC RFB 4.1 uses framed messages with 16-bit types.
+  const int rfb4UpdateStart = 4;
+  const int rfb4UpdateEnd = 5;
+  const int rfb4Init = 16;
+  const int rfb4EnableExtension = 17;
+  const int rfb4Extension = 18;
+  const int rfb4Sync = 20;
+  const int rfb4Rectangle = 0x8000;
+
   // server to client
 
   const int msgTypeFramebufferUpdate = 0;

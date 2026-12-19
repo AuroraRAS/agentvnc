@@ -1148,10 +1148,12 @@ void FtpServer::processControlLine(ClientSession* s, const std::string& rawLine)
   }
 
   if (cmd == "FEAT") {
-    sendReply(s,
-      "211-Features:\r\n"
-      " MDTM\r\n"
-      " REST STREAM\r\n"
+    rfb::FileTransferClient* ft = backend_ ? backend_->fileTransfer() : nullptr;
+    bool resume = !ft || !ft->isSupported() ||
+                  ft->caps().canResumeDownload || ft->caps().canResumeUpload;
+    sendReply(s, std::string("211-Features:\r\n"
+      " MDTM\r\n") +
+      (resume ? " REST STREAM\r\n" : "") +
       " SIZE\r\n"
       " MLST type*;size*;modify*;\r\n"
       " MLSD\r\n"
@@ -2158,7 +2160,7 @@ void FtpServer::onDownloadStarted(bool ok, uint64_t /*totalSize*/,
 
   activeOp_.startedAt = time(nullptr);
   rfb::FileTransferClient* ft = backend_->fileTransfer();
-  if (ft != nullptr && ft->caps().protocol == rfb::FileTransferProtocol::Tight2) {
+  if (ft != nullptr && ft->needsDownloadRequests()) {
     ft->requestMoreDownloadData();
     backend_->flushOutput();
   }
@@ -2184,7 +2186,7 @@ void FtpServer::onDownloadData(const uint8_t* data, size_t len)
 
   rfb::FileTransferClient* ft = backend_->fileTransfer();
   if (ft != nullptr &&
-      ft->caps().protocol == rfb::FileTransferProtocol::Tight2 &&
+      ft->needsDownloadRequests() &&
       !rfbDownloadFinished_) {
     size_t unread = s->dataOutBuf.size() - s->dataOutOff;
     if (unread < kLowWaterMark) {
@@ -2269,6 +2271,12 @@ void FtpServer::onUploadReady(bool ok, const std::string& error)
 
   activeOp_.startedAt = time(nullptr);
   beginPortOrWaitTransfer(s);
+}
+
+void FtpServer::onUploadProgress()
+{
+  if (activeOp_.kind == OpKind::Stor)
+    activeOp_.startedAt = time(nullptr);
 }
 
 void FtpServer::onUploadChunkAck()

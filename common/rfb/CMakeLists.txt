@@ -65,6 +65,8 @@ add_library(rfbclient STATIC
   DecodeManager.cxx
   Decoder.cxx
   FileTransferClient.cxx
+  RealVNC.cxx
+  RealVNCFileTransfer.cxx
   HextileDecoder.cxx
   JPEGDecoder.cxx
   RREDecoder.cxx

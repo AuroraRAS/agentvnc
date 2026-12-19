@@ -289,8 +289,8 @@ core::EnumParameter
               core::format(
                 "%s (%s)",
                 _("Preferred RFB file transfer protocol"),
-                "Auto, Tight2, Tight13, Ultra").c_str(),
-              {"Auto", "Tight2", "Tight13", "Ultra"}, "Auto");
+                "Auto, Tight2, Tight13, Ultra, RealVNC").c_str(),
+              {"Auto", "Tight2", "Tight13", "Ultra", "RealVNC"}, "Auto");
 #endif
 
 static const char* IDENTIFIER_STRING = "TigerVNC Configuration file Version 1.0";

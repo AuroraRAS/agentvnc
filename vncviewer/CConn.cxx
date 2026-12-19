@@ -199,6 +199,7 @@ CConn::CConn()
 #ifndef WIN32
   supportsFileTransfer = true;
   preferTightForFileTransfer = ::ftpServer;
+  fileTransferClient().setAutoDetectRealVNC(::ftpServer);
 #endif
 
 #ifdef HAVE_AUDIO
@@ -217,7 +218,9 @@ CConn::CConn()
   setQualityLevel(::qualityLevel);
 
 #ifndef WIN32
-  if (::ftpProtocol == "Tight2")
+  if (::ftpProtocol == "RealVNC" && ::ftpServer)
+    fileTransferClient().setPreferredProtocol(rfb::FileTransferProtocol::RealVNC);
+  else if (::ftpProtocol == "Tight2")
     fileTransferClient().setPreferredProtocol(rfb::FileTransferProtocol::Tight2);
   else if (::ftpProtocol == "Tight13")
     fileTransferClient().setPreferredProtocol(rfb::FileTransferProtocol::Tight13);
@@ -1232,7 +1235,9 @@ void CConn::stopFtpServer()
 
 void CConn::updateFtpServer()
 {
-  if (::ftpProtocol == "Tight2")
+  if (::ftpProtocol == "RealVNC")
+    fileTransferClient().setPreferredProtocol(rfb::FileTransferProtocol::RealVNC);
+  else if (::ftpProtocol == "Tight2")
     fileTransferClient().setPreferredProtocol(rfb::FileTransferProtocol::Tight2);
   else if (::ftpProtocol == "Tight13")
     fileTransferClient().setPreferredProtocol(rfb::FileTransferProtocol::Tight13);

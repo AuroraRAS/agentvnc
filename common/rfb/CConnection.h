@@ -26,6 +26,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include <core/Configuration.h>
 
@@ -156,7 +157,7 @@ namespace rfb {
     // is active.
     void setPF(const PixelFormat& pf);
 
-    rdr::InStream* getInStream() { return is; }
+    rdr::InStream* getInStream() { return rectStream ? rectStream : is; }
     rdr::OutStream* getOutStream() { return os; }
 
     // Access method used by SSecurity implementations that can verify servers'
@@ -374,6 +375,8 @@ namespace rfb {
     bool processSecurityResultMsg();
     bool processSecurityReasonMsg();
     bool processInitMsg();
+    bool processRealVNCMsg();
+    void readRealVNCMsg(rdr::InStream* input);
     void throwAuthError();
     void securityCompleted();
 
@@ -381,6 +384,9 @@ namespace rfb {
     void requestNewUpdate();
     void updateEncodings();
 
+    std::vector<uint8_t> realVNCMessage;
+    rdr::InStream* rectStream = nullptr;
+    bool realVNCUpdating = false;
     rdr::InStream* is;
     rdr::OutStream* os;
     CMsgReader* reader_;
