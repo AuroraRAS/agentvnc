@@ -109,6 +109,7 @@ private:
   void flushPendingClipboard();
 
   void handlePointerEvent(const core::Point& pos, uint16_t buttonMask);
+  bool agentControlsPointer() const;
   static void handlePointerTimeout(void *data);
 
   void resetKeyboard();
