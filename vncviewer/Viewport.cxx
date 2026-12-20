@@ -491,6 +491,11 @@ int Viewport::handle(int event)
       buttonMask |= 1 << 8;
 #endif
 
+    if (!viewOnly && cc->hasAgentBridge() &&
+        ((event == FL_PUSH) || (event == FL_MOUSEWHEEL))) {
+      cc->notifyHumanInput();
+    }
+
     if (event == FL_MOUSEWHEEL) {
       wheelMask = 0;
       if (Fl::event_dy() < 0)
@@ -507,11 +512,6 @@ int Viewport::handle(int event)
       handlePointerEvent({Fl::event_x() - x(), Fl::event_y() - y()},
                          buttonMask | wheelMask);
     } 
-
-    if (!viewOnly && cc->hasAgentBridge() &&
-        ((event == FL_PUSH) || (event == FL_MOUSEWHEEL))) {
-      cc->notifyHumanInput();
-    }
 
     handlePointerEvent({Fl::event_x() - x(), Fl::event_y() - y()}, buttonMask);
     return 1;
@@ -546,11 +546,21 @@ int Viewport::handle(int event)
   return Fl_Widget::handle(event);
 }
 
+bool Viewport::agentControlsPointer() const
+{
+  return cc->hasAgentBridge() && agentCollaborate && !cc->isAgentPaused();
+}
+
 void Viewport::sendPointerEvent(const core::Point& pos,
                                 uint16_t buttonMask)
 {
   if (viewOnly)
       return;
+
+  // Clicks and scrolling take over before reaching here. If the operator
+  // resumed mid-drag, allow the outstanding button release through.
+  if (agentControlsPointer() && !(lastButtonMask & ~buttonMask))
+    return;
 
   if ((pointerEventInterval == 0) || (buttonMask != lastButtonMask)) {
     try {
@@ -673,6 +683,10 @@ void Viewport::handlePointerTimeout(void *data)
   Viewport *self = (Viewport *)data;
 
   assert(self);
+
+  // A move queued during takeover may fire after resume.
+  if (self->agentControlsPointer())
+    return;
 
   try {
     self->cc->sendPointerEvent(self->lastPointerPos,

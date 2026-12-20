@@ -290,6 +290,28 @@ def start_mock_gemini_server(backend: MockGeminiBackend) -> ThreadingHTTPServer:
 
 
 class WorkspaceAndAssistantTests(unittest.TestCase):
+    def test_pending_instruction_waits_for_explicit_resume(self):
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal):
+                executor = agent_mod.VncDesktopExecutor(mock.Mock())
+                executor.set_overlay = mock.Mock()
+                paused = dict(connected=True, agent_paused=True, human_action_count=2)
+                executor.get_status = mock.Mock(side_effect=[
+                    paused,
+                    dict(paused, pending_user_messages=int(not terminal)),
+                    paused,
+                    dict(paused, agent_paused=False, human_action_count=5),
+                ])
+                executor.poll_user_messages = mock.Mock(return_value=(["next"], 2, True))
+                executor.resume_agent = mock.Mock()
+                with mock.patch("sys.stdin") as stdin, mock.patch(
+                    "select.select", side_effect=[([stdin], [], []), ([], [], [])]
+                ):
+                    stdin.readline.return_value = "next\n"
+                    result = executor.wait_for_next_instruction(poll_interval=0, use_stdin=terminal)
+                executor.resume_agent.assert_not_called()
+                self.assertEqual(result, ("next", 3))
+
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="tigervnc_ws_test_")
 

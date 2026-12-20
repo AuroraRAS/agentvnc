@@ -423,6 +423,9 @@ class VncDesktopExecutor:
         else:
             print("  - Send '/exit' or '/quit' as a note, or close vncviewer / press Ctrl+C to end.")
 
+        # A final model response can arrive during takeover. Notes and
+        # terminal instructions remain queued until the operator resumes.
+        pending: List[str] = []
         try:
             while True:
                 if viewer_proc is not None and viewer_proc.poll() is not None:
@@ -440,18 +443,19 @@ class VncDesktopExecutor:
                     return None
 
                 if int(st.get("pending_user_messages", 0)) > 0:
-                    notes, end_human, paused = self.poll_user_messages()
+                    notes, _, _ = self.poll_user_messages()
                     cleaned = [str(n).strip() for n in notes if str(n).strip()]
                     if any(n.lower() in ("/exit", "/quit") for n in cleaned):
                         print("\n[COLLAB] Received exit command; ending session.")
                         return None
-                    if cleaned:
-                        instruction = "\n".join(cleaned)
-                        if paused:
-                            self.resume_agent()
-                        human_delta = max(0, end_human - start_human)
-                        print(f"\n[COLLAB] Received instruction from vncviewer: {instruction}")
-                        return instruction, human_delta
+                    pending.extend(cleaned)
+                    continue
+
+                if pending and not st.get("agent_paused"):
+                    instruction = "\n".join(pending)
+                    end_human = int(st.get("human_action_count", start_human))
+                    print(f"\n[COLLAB] Received instruction: {instruction}")
+                    return instruction, max(0, end_human - start_human)
 
                 if (
                     not st.get("agent_paused")
@@ -485,32 +489,7 @@ class VncDesktopExecutor:
                             print("\n[COLLAB] Exit requested; ending session.")
                             return None
 
-                        try:
-                            st_now = self.get_status()
-                        except (EOFError, ConnectionError, BrokenPipeError, OSError) as e:
-                            print(f"\n[COLLAB] Viewer disconnected ({e}); ending session.")
-                            return None
-
-                        if not st_now.get("connected"):
-                            print("\n[COLLAB] VNC connection closed; ending session.")
-                            return None
-
-                        paused = bool(st_now.get("agent_paused"))
-                        end_human = int(st_now.get("human_action_count", start_human))
-                        if int(st_now.get("pending_user_messages", 0)) > 0:
-                            notes, end_human, paused = self.poll_user_messages()
-                            cleaned = [str(n).strip() for n in notes if str(n).strip()]
-                            if any(n.lower() in ("/exit", "/quit") for n in cleaned):
-                                print("\n[COLLAB] Received exit command; ending session.")
-                                return None
-                            if cleaned:
-                                instruction = instruction + "\n" + "\n".join(cleaned)
-
-                        if paused:
-                            self.resume_agent()
-                        human_delta = max(0, end_human - start_human)
-                        print(f"\n[COLLAB] Received instruction from terminal: {instruction}")
-                        return instruction, human_delta
+                        pending.append(instruction)
                 else:
                     time.sleep(poll_interval)
         except KeyboardInterrupt:
