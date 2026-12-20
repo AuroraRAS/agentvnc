@@ -75,8 +75,8 @@ Agent Viewer Options
   points use remote framebuffer coordinates and stay aligned with the desktop
   as the local display scale or ``-ScaleFactor`` changes.
 * ``-AgentCollaborate`` - Enable collaborative mode (implies ``-AgentOverlay``)
-  where local mouse or keyboard input automatically pauses agent input for
-  immediate human takeover.
+  where mouse movement stays local until takeover. Clicking, scrolling, or
+  pressing a key pauses agent input and gives the operator control.
 
 Interactive Controls (Windowed Mode)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -87,7 +87,8 @@ operator can use the viewer shortcut modifiers (configured via
 
 * ``<Shortcut>+P`` or **Pause agent input** - Pause or resume agent input.
 * ``<Shortcut>+N`` or **Send note to agent...** - Queue a text note that the
-  agent retrieves via ``POLL_USER_MESSAGES``.
+  agent retrieves via ``POLL_USER_MESSAGES``. Sending a note while paused
+  leaves the agent paused until you resume.
 * **Show agent overlay** / **Collaborative takeover** - Toggle the live overlay
   and automatic human takeover from the context menu.
 
