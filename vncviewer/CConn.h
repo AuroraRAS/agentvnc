@@ -92,6 +92,7 @@ public:
   void ensureSocketWriteWatch();
 
   bool isAgentPaused() const { return agentPaused; }
+  bool isAuthPromptActive() const { return authPromptActive; }
   void setAgentPaused(bool paused, const char* reason = nullptr);
   const std::string& getAgentPauseReason() const { return agentPauseReason; }
 
@@ -248,6 +249,7 @@ private:
   bool socketWatched;
   bool socketWatchWrite;
   bool agentPaused;
+  bool authPromptActive;
   bool inFramebufferUpdate;
   uint64_t frameSeq;
   uint64_t damageCount;

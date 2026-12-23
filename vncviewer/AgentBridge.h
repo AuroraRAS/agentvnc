@@ -41,6 +41,7 @@ public:
   void stop();
 
   void setConnection(CConn* conn);
+  void setLastError(const std::string& error);
   int getWakeFd() const { return mainWakePipe_[0]; }
 
   void processPendingRequests();
@@ -87,6 +88,7 @@ private:
   int ipcWakePipe_[2];
 
   CConn* conn_;
+  std::string lastError_;
   bool started_;
   bool stopRequested_;
   std::thread ioThread_;

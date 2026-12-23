@@ -23,6 +23,7 @@
 #endif
 
 #include <assert.h>
+#include <stdlib.h>
 #include <chrono>
 #ifndef _WIN32
 #include <unistd.h>
@@ -310,6 +311,12 @@ static int64_t steadyNowMs()
     steady_clock::now().time_since_epoch()).count();
 }
 
+struct ScopedBool {
+  bool& flag;
+  explicit ScopedBool(bool& f) : flag(f) { flag = true; }
+  ~ScopedBool() { flag = false; }
+};
+
 CConn::CConn()
   : serverPort(0), sock(nullptr),
     msgTimer(this, &CConn::processNextMsg), desktop(nullptr),
@@ -321,7 +328,7 @@ CConn::CConn()
     lastServerEncoding((unsigned int)-1), bpsEstimate(20000000),
     agentBridge(nullptr), sessionInitialized(false),
     socketWatched(false), socketWatchWrite(false),
-    agentPaused(false), inFramebufferUpdate(false),
+    agentPaused(false), authPromptActive(false), inFramebufferUpdate(false),
     frameSeq(0), damageCount(0), resizeCount(0), lastUpdateMs(0),
     nextAgentKeyCode(0x40000000),
     hasAgentClipboard(false), hasRemoteClipboardData(false),
@@ -472,6 +479,24 @@ void CConn::connect(const char* vncServerName, network::Socket* socket)
       abort_connection(_("Failed to connect to \"%s\":\n\n%s"),
                        vncServerName, e.what());
       return;
+    }
+  } else {
+    const char* peer = sock->getPeerAddress();
+    if (peer != nullptr && peer[0] != '\0')
+      serverHost = peer;
+    const char* endpoint = sock->getPeerEndpoint();
+    if (endpoint != nullptr) {
+      std::string ep(endpoint);
+      size_t sep = ep.rfind("::");
+      if (sep != std::string::npos)
+        serverPort = atoi(ep.c_str() + sep + 2);
+    }
+    if (!serverHost.empty()) {
+      if (serverPort > 0)
+        vlog.info(_("Accepted connection from %s port %d"),
+                  serverHost.c_str(), serverPort);
+      else
+        vlog.info(_("Accepted connection from %s"), serverHost.c_str());
     }
   }
 
@@ -726,6 +751,7 @@ void CConn::getUserPasswd(std::string *user, std::string *password)
     throw rfb::auth_cancelled();
   }
 
+  ScopedBool authGuard(authPromptActive);
   AuthDialog d(isSecure(), user != nullptr, password != nullptr);
   d.show();
   while (d.shown())
@@ -899,6 +925,8 @@ bool CConn::verifyCertificate(unsigned int status,
     vlog.error(_("Server TLS certificate cannot be interactively approved in headless mode"));
     return false;
   }
+
+  ScopedBool authGuard(authPromptActive);
 
   /* New host */
   if (known == GNUTLS_E_NO_CERTIFICATE_FOUND) {
@@ -1135,6 +1163,8 @@ bool CConn::verifyHostKey(const uint8_t* key, size_t length,
                fingerprint);
     return false;
   }
+
+  ScopedBool authGuard(authPromptActive);
 
   std::string text = core::format(
     _("The server has provided the following identifying information:\n"

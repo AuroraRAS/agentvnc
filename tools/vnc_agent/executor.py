@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import re
 import select
 import struct
 import subprocess
@@ -116,6 +117,74 @@ class AgentPausedError(RuntimeError):
     """Raised when synthetic input is blocked by operator PAUSE_AGENT."""
 
 
+def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
+    if not viewer_log_path or not os.path.exists(viewer_log_path):
+        return ""
+    try:
+        with open(viewer_log_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.read().splitlines()
+    except OSError:
+        return ""
+
+    ignore_prefixes = (
+        "TigerVNC v",
+        "Built on:",
+        "Copyright",
+        "See https://",
+        "DecodeManager:",
+        "AgentBridge:",
+        "Listening on port",
+        "Connected to ",
+        "Accepted connection ",
+        "Server supports ",
+        "Using RFB ",
+        "Choosing security ",
+        "Server offers ",
+        "Upgrading security ",
+        "Termination signal ",
+    )
+    error_lines: List[str] = []
+    for line in raw_lines[-80:]:
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        # Skip timestamp header lines like "Wed Dec 23 01:39:22 2026"
+        if re.match(r"^[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$", cleaned):
+            continue
+        # Strip component prefix only for matching ignore list
+        msg = re.sub(r"^[A-Za-z0-9_]+:\s+", "", cleaned)
+        if any(cleaned.startswith(p) or msg.startswith(p) for p in ignore_prefixes):
+            continue
+        error_lines.append(cleaned)
+    return " | ".join(error_lines[-4:])
+
+
+def _format_viewer_exit_error(
+    viewer_proc: Optional[Any],
+    viewer_log_path: Optional[str],
+    exc: Optional[BaseException],
+) -> str:
+    rc: Optional[int] = None
+    if viewer_proc is not None:
+        rc = viewer_proc.poll()
+        if rc is None:
+            try:
+                rc = viewer_proc.wait(timeout=0.5)
+            except Exception:
+                rc = viewer_proc.poll()
+    detail = _extract_viewer_log_error(viewer_log_path)
+    parts = ["vncviewer exited before the session became ready"]
+    if rc is not None:
+        parts[0] = f"vncviewer exited (code {rc}) before the session became ready"
+    if detail:
+        parts.append(detail)
+    elif exc is not None:
+        parts.append(str(exc))
+    if viewer_log_path:
+        parts.append(f"see {viewer_log_path}")
+    return ": ".join(parts[:2]) + (f" ({parts[2]})" if len(parts) > 2 else "")
+
+
 class VncDesktopExecutor:
     """Executes Gemini ENVIRONMENT_DESKTOP, FTP, workspace, memory, and peer tools."""
 
@@ -143,18 +212,43 @@ class VncDesktopExecutor:
         self._last_pointer_xy: Tuple[int, int] = (0, 0)
         self._held_keysyms: set = set()
 
-    def wait_ready(self, timeout: float = 15.0) -> Dict[str, Any]:
+    def wait_ready(
+        self,
+        timeout: float = 15.0,
+        viewer_proc: Optional[Any] = None,
+        viewer_log_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
         deadline = time.monotonic() + timeout
         last_status: Dict[str, Any] = {}
-        while time.monotonic() < deadline:
-            hdr, _ = self.client.request("GET_STATUS")
+        notified_auth_prompt = False
+        while True:
+            try:
+                hdr, _ = self.client.request("GET_STATUS")
+            except (EOFError, ConnectionError, OSError) as exc:
+                raise RuntimeError(
+                    _format_viewer_exit_error(viewer_proc, viewer_log_path, exc)
+                ) from exc
             if not hdr.get("ok"):
                 raise RuntimeError(f"GET_STATUS failed: {hdr}")
             last_status = hdr
+            last_error = str(hdr.get("last_error") or "").strip()
+            if last_error:
+                raise RuntimeError(f"VNC connection failed: {last_error}")
             if hdr.get("ready") and hdr.get("frame_seq", 0) > 0 and hdr.get("width", 0) > 0 and hdr.get("height", 0) > 0:
                 self.width = int(hdr["width"])
                 self.height = int(hdr["height"])
                 return hdr
+            if hdr.get("auth_prompt_active"):
+                if not notified_auth_prompt:
+                    print("Waiting for interactive VNC authentication in viewer window...")
+                    notified_auth_prompt = True
+                deadline = time.monotonic() + timeout
+            elif time.monotonic() >= deadline:
+                break
+            if viewer_proc is not None and viewer_proc.poll() is not None:
+                raise RuntimeError(
+                    _format_viewer_exit_error(viewer_proc, viewer_log_path, None)
+                )
             time.sleep(0.1)
         raise TimeoutError(f"VNC session not ready within {timeout}s: {last_status}")
 

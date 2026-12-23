@@ -728,6 +728,11 @@ void AgentBridge::setConnection(CConn* conn)
   conn_ = conn;
 }
 
+void AgentBridge::setLastError(const std::string& error)
+{
+  lastError_ = error;
+}
+
 void AgentBridge::drainPipe(int fd)
 {
   uint8_t buf[128];
@@ -829,6 +834,7 @@ void AgentBridge::handleRequest(const InboundRequest& req)
   if (cmd == "GET_STATUS") {
     bool connected = conn_ && conn_->isConnected();
     bool ready = conn_ && conn_->isSessionReady();
+    bool authPromptActive = conn_ && conn_->isAuthPromptActive();
     bool paused = conn_ && conn_->isAgentPaused();
     int width = ready ? conn_->server.width() : 0;
     int height = ready ? conn_->server.height() : 0;
@@ -875,7 +881,7 @@ void AgentBridge::handleRequest(const InboundRequest& req)
     }
 
     std::string fields = core::format(
-      "\"connected\":%s,\"ready\":%s,\"headless\":%s,\"view_only\":%s,"
+      "\"connected\":%s,\"ready\":%s,\"auth_prompt_active\":%s,\"last_error\":%s,\"headless\":%s,\"view_only\":%s,"
       "\"agent_paused\":%s,\"pause_reason\":%s,"
       "\"collaborate\":%s,\"overlay\":%s,"
       "\"human_action_count\":%llu,\"last_human_input_ms\":%lld,"
@@ -887,6 +893,8 @@ void AgentBridge::handleRequest(const InboundRequest& req)
       "\"ftp_supported\":%s,\"ftp_ready\":%s,\"ftp_protocol\":%s",
       connected ? "true" : "false",
       ready ? "true" : "false",
+      authPromptActive ? "true" : "false",
+      jsonEscape(lastError_).c_str(),
       (bool)headless ? "true" : "false",
       (bool)viewOnly ? "true" : "false",
       paused ? "true" : "false",
