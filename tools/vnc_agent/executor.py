@@ -118,11 +118,14 @@ class AgentPausedError(RuntimeError):
 
 
 def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
-    if not viewer_log_path or not os.path.exists(viewer_log_path):
+    if not viewer_log_path:
         return ""
     try:
-        with open(viewer_log_path, "r", encoding="utf-8", errors="replace") as f:
-            raw_lines = f.read().splitlines()
+        with open(viewer_log_path, "rb") as f:
+            # A reverse listener can have been running for a long time.
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 16384))
+            raw_lines = f.read(16384).decode("utf-8", errors="replace").splitlines()
     except OSError:
         return ""
 
@@ -146,7 +149,7 @@ def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
     error_lines: List[str] = []
     for line in raw_lines[-80:]:
         cleaned = line.strip()
-        if not cleaned:
+        if not cleaned or cleaned == "main:":
             continue
         # Skip timestamp header lines like "Wed Dec 23 01:39:22 2026"
         if re.match(r"^[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}$", cleaned):
@@ -159,30 +162,14 @@ def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
     return " | ".join(error_lines[-4:])
 
 
-def _format_viewer_exit_error(
-    viewer_proc: Optional[Any],
-    viewer_log_path: Optional[str],
-    exc: Optional[BaseException],
-) -> str:
-    rc: Optional[int] = None
-    if viewer_proc is not None:
-        rc = viewer_proc.poll()
-        if rc is None:
-            try:
-                rc = viewer_proc.wait(timeout=0.5)
-            except Exception:
-                rc = viewer_proc.poll()
+def viewer_exit_error(rc: int, viewer_log_path: Optional[str]) -> RuntimeError:
     detail = _extract_viewer_log_error(viewer_log_path)
-    parts = ["vncviewer exited before the session became ready"]
-    if rc is not None:
-        parts[0] = f"vncviewer exited (code {rc}) before the session became ready"
+    message = f"vncviewer exited (code {rc}) before the session became ready"
     if detail:
-        parts.append(detail)
-    elif exc is not None:
-        parts.append(str(exc))
+        message += f": {detail}"
     if viewer_log_path:
-        parts.append(f"see {viewer_log_path}")
-    return ": ".join(parts[:2]) + (f" ({parts[2]})" if len(parts) > 2 else "")
+        message += f" (see {viewer_log_path})"
+    return RuntimeError(message)
 
 
 class VncDesktopExecutor:
@@ -224,16 +211,31 @@ class VncDesktopExecutor:
         while True:
             try:
                 hdr, _ = self.client.request("GET_STATUS")
-            except (EOFError, ConnectionError, OSError) as exc:
-                raise RuntimeError(
-                    _format_viewer_exit_error(viewer_proc, viewer_log_path, exc)
-                ) from exc
+            except (EOFError, OSError) as exc:
+                # The bridge closes just before the child exits. A socket
+                # timeout or a lost external connection alone proves no exit.
+                if viewer_proc is not None:
+                    rc = viewer_proc.poll()
+                    if rc is None:
+                        try:
+                            rc = viewer_proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if rc is not None:
+                        raise viewer_exit_error(rc, viewer_log_path) from exc
+                if isinstance(exc, TimeoutError):
+                    raise TimeoutError("Timed out waiting for AgentSocket GET_STATUS") from exc
+                raise RuntimeError(f"AgentSocket GET_STATUS failed: {exc}") from exc
             if not hdr.get("ok"):
                 raise RuntimeError(f"GET_STATUS failed: {hdr}")
             last_status = hdr
             last_error = str(hdr.get("last_error") or "").strip()
             if last_error:
                 raise RuntimeError(f"VNC connection failed: {last_error}")
+            if viewer_proc is not None:
+                rc = viewer_proc.poll()
+                if rc is not None:
+                    raise viewer_exit_error(rc, viewer_log_path)
             if hdr.get("ready") and hdr.get("frame_seq", 0) > 0 and hdr.get("width", 0) > 0 and hdr.get("height", 0) > 0:
                 self.width = int(hdr["width"])
                 self.height = int(hdr["height"])
@@ -245,10 +247,6 @@ class VncDesktopExecutor:
                 deadline = time.monotonic() + timeout
             elif time.monotonic() >= deadline:
                 break
-            if viewer_proc is not None and viewer_proc.poll() is not None:
-                raise RuntimeError(
-                    _format_viewer_exit_error(viewer_proc, viewer_log_path, None)
-                )
             time.sleep(0.1)
         raise TimeoutError(f"VNC session not ready within {timeout}s: {last_status}")
 

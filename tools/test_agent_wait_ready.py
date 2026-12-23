@@ -1,15 +1,70 @@
 """Unit tests for VncDesktopExecutor.wait_ready error handling and auth prompts."""
 
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from vnc_agent import executor as executor_mod
+from vnc_agent import runner
 from vnc_agent.executor import VncDesktopExecutor
 
 
 class WaitReadyTest(unittest.TestCase):
+    def test_viewer_exit_before_socket_reports_reason(self):
+        proc = Mock()
+        proc.poll.return_value = 1
+        with tempfile.TemporaryDirectory() as td:
+            log = os.path.join(td, "vncviewer.log")
+            with open(log, "w", encoding="utf-8") as f:
+                f.write(" main:        Authentication with 127.0.0.1 failed.\n"
+                        " main:        \n"
+                        " main:        No compatible connection security method is available.\n")
+            for listen in (False, True):
+                with self.subTest(listen=listen), self.assertRaisesRegex(
+                    RuntimeError, "code 1.*127.0.0.1.*No compatible connection"
+                ):
+                    runner._open_agent_socket(os.path.join(td, "agent.sock"), proc, log, listen)
+
+    @patch.object(runner.time, "sleep", return_value=None)
+    @patch.object(runner, "AgentClient")
+    def test_retries_until_spawned_socket_listens(self, factory, _sleep):
+        proc = Mock()
+        proc.poll.return_value = None
+        client = factory.return_value
+        client.connect.side_effect = [PermissionError(), ConnectionRefusedError(), None]
+        with patch.object(runner.os.path, "exists", side_effect=[False, True, True, True]):
+            with runner._open_agent_socket("agent.sock", proc, None, listen=True) as opened:
+                self.assertIs(opened, client)
+                self.assertEqual(client.close.call_count, 2)
+        self.assertEqual(client.close.call_count, 3)
+
+    def test_live_viewer_timeout_is_not_an_exit(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("vncviewer", 0.5)
+        client = Mock()
+        client.request.side_effect = TimeoutError("timed out")
+        with self.assertRaisesRegex(TimeoutError, "GET_STATUS"):
+            VncDesktopExecutor(client).wait_ready(viewer_proc=proc)
+
+    def test_existing_socket_disconnect_does_not_claim_viewer_exit(self):
+        client = Mock()
+        client.request.side_effect = EOFError("Socket closed")
+        with self.assertRaisesRegex(RuntimeError, "AgentSocket GET_STATUS failed: Socket closed"):
+            VncDesktopExecutor(client).wait_ready()
+
+    def test_viewer_exit_wins_over_ready_status(self):
+        proc = Mock()
+        proc.poll.return_value = 1
+        client = Mock()
+        client.request.return_value = (
+            dict(ok=True, ready=True, frame_seq=1, width=64, height=64), b""
+        )
+        with self.assertRaisesRegex(RuntimeError, "exited .*code 1"):
+            VncDesktopExecutor(client).wait_ready(viewer_proc=proc)
+
     def test_fails_fast_on_viewer_last_error(self):
         client = Mock()
         client.request.return_value = (
