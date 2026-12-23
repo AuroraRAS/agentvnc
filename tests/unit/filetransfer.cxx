@@ -403,6 +403,29 @@ TEST(FileTransferUnit, CSecurityTight_TightVNC4NoAuthSignature)
   }
 }
 
+TEST(FileTransferUnit, CSecurityTight_UnsupportedPrimaryPassword)
+{
+  std::vector<uint8_t> serverBytes;
+  appendU32BE(&serverBytes, 0); // nTunnels
+  appendU32BE(&serverBytes, 1); // nAuthTypes
+  appendCap(&serverBytes, 1133, "TGHT", "SRP6DUAL");
+
+  rdr::MemInStream in(serverBytes.data(), serverBytes.size());
+  rdr::MemOutStream out;
+  TestCConnection conn;
+  conn.setStreams(&in, &out);
+  rfb::SecurityClient sec;
+  rfb::CSecurityTight tight(&conn, &sec);
+
+  try {
+    tight.processMsg();
+    FAIL() << "Expected rejection of unsupported authentication";
+  } catch (const rfb::protocol_error& e) {
+    EXPECT_NE(std::string(e.what()).find("SRP6DUAL"), std::string::npos);
+  }
+  EXPECT_EQ(out.length(), 0U);
+}
+
 TEST(FileTransferUnit, CSecurityTight_VncAuth)
 {
   TestCConnection conn;
