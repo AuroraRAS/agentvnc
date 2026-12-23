@@ -350,6 +350,59 @@ TEST(FileTransferUnit, CSecurityTight_NoTunnelNoAuth_Incremental)
   EXPECT_EQ(p[7], 1U); // tightAuthNone
 }
 
+TEST(FileTransferUnit, CSecurityTight_TightVNC4NoAuthSignature)
+{
+  std::vector<uint8_t> serverBytes;
+  appendU32BE(&serverBytes, 0); // nTunnels
+  appendU32BE(&serverBytes, 2); // nAuthTypes
+  appendCap(&serverBytes, rfb::tightAuthNone, rfb::tightVendorStandard,
+            rfb::sigTightAuthVnc);
+  appendCap(&serverBytes, 1133, rfb::tightVendorTight, "SRP6DUAL");
+
+  // Sub-case A: default SecurityClient allowing secTypeNone accepts code 1
+  {
+    TestCConnection conn;
+    rdr::MemOutStream out;
+    ChunkedInStream in;
+    in.setBuffer(serverBytes);
+    conn.setStreams(&in, &out);
+
+    rfb::SecurityClient sec;
+    rfb::CSecurityTight tight(&conn, &sec);
+
+    bool done = false;
+    for (size_t i = 0; i < serverBytes.size() && !done; i++) {
+      in.expose(1);
+      done = tight.processMsg();
+    }
+    if (!done)
+      done = tight.processMsg();
+
+    EXPECT_TRUE(done);
+    EXPECT_EQ(tight.getEffectiveType(), rfb::secTypeNone);
+    ASSERT_EQ(out.length(), 4U);
+    EXPECT_EQ(out.data()[0], 0U);
+    EXPECT_EQ(out.data()[1], 0U);
+    EXPECT_EQ(out.data()[2], 0U);
+    EXPECT_EQ(out.data()[3], 1U);
+  }
+
+  // Sub-case B: restricted SecurityClient disallowing secTypeNone rejects it
+  {
+    TestCConnection conn;
+    rdr::MemOutStream out;
+    rdr::MemInStream in(serverBytes.data(), serverBytes.size());
+    conn.setStreams(&in, &out);
+
+    rfb::SecurityClient sec;
+    std::list<uint32_t> onlyVnc = { rfb::secTypeTight, rfb::secTypeVncAuth };
+    sec.SetSecTypes(onlyVnc);
+
+    rfb::CSecurityTight tight(&conn, &sec);
+    EXPECT_THROW(tight.processMsg(), rfb::protocol_error);
+  }
+}
+
 TEST(FileTransferUnit, CSecurityTight_VncAuth)
 {
   TestCConnection conn;
