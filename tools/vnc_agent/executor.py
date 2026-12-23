@@ -125,7 +125,7 @@ def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
             # A reverse listener can have been running for a long time.
             size = f.seek(0, os.SEEK_END)
             f.seek(max(0, size - 16384))
-            raw_lines = f.read(16384).decode("utf-8", errors="replace").splitlines()
+            tail = f.read(16384).decode("utf-8", errors="replace")
     except OSError:
         return ""
 
@@ -146,8 +146,11 @@ def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
         "Upgrading security ",
         "Termination signal ",
     )
+    # Logger_File indents wrapped words, but repeats the component name
+    # for explicit newlines. Reassemble messages before filtering them.
+    lines = re.sub(r"\n {2,}", " ", tail).splitlines()
     error_lines: List[str] = []
-    for line in raw_lines[-80:]:
+    for line in lines[-80:]:
         cleaned = line.strip()
         if not cleaned or cleaned == "main:":
             continue
@@ -159,6 +162,16 @@ def _extract_viewer_log_error(viewer_log_path: Optional[str]) -> str:
         if any(cleaned.startswith(p) or msg.startswith(p) for p in ignore_prefixes):
             continue
         error_lines.append(cleaned)
+    # main logs the final connection error after the component diagnostics.
+    if error_lines and error_lines[-1].startswith("main:"):
+        messages = []
+        for line in reversed(error_lines[-4:]):
+            if not line.startswith("main:"):
+                break
+            message = line[len("main:"):].strip()
+            if message not in messages:
+                messages.append(message)
+        return " ".join(reversed(messages))
     return " | ".join(error_lines[-4:])
 
 
