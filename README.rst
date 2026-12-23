@@ -120,6 +120,11 @@ that advances when the viewer receives clipboard data.  When the embedded FTP
 bridge is enabled, ``GET_STATUS`` also reports ``ftp_enabled``, ``ftp_running``,
 ``ftp_url``, ``ftp_supported``, ``ftp_ready``, and ``ftp_protocol``.
 
+During connection setup, ``GET_STATUS`` sets ``auth_prompt_active`` while the
+viewer waits for a password, certificate decision, or host key confirmation.
+If the viewer is displaying a connection error, ``last_error`` contains the
+message. The viewer clears it when a new connection attempt starts.
+
 To verify a running ``-AgentSocket`` session, run the bundled Python test
 client (uses only the Python standard library)::
 
@@ -167,6 +172,11 @@ Key agent flags:
 * ``--socket <path>`` - Connect to an existing ``-AgentSocket`` instead of
   spawning ``vncviewer`` (FTP bridge URL is auto-discovered from
   ``GET_STATUS``).
+* ``--vnc-listen [PORT]`` - Wait for a reverse VNC connection on all
+  interfaces. The default port is ``5500``. The viewer creates the agent
+  socket after accepting a connection. Use ``--windowed`` or ``--collaborate``
+  for interactive authentication. The agent suspends its 15-second startup
+  timeout while an authentication prompt is open.
 * ``--model <name>``, ``--max-turns <n>``, ``--thinking-level <level>``,
   ``--recovery-thinking-level <level>`` - Configure model behavior and adaptive
   error recovery.
@@ -399,6 +409,14 @@ FTP Bridge Viewer Options
   accepted).
 * ``-FtpProtocol <Auto|Tight2|Tight13|Ultra|RealVNC>`` - Preferred RFB file transfer
   protocol (default: ``Auto``).
+
+TightVNC 4.x authentication
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+TightVNC 4.1.0 can advertise the ``Tight2`` file transfer protocol. The
+viewer must first negotiate a mutually supported authentication method.
+If the server offers only TightVNC primary passwords (``SRP6DUAL``), this
+viewer reports the unsupported method and stops before file transfer starts.
 
 RealVNC File Transfer and File Manager
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
