@@ -18,9 +18,17 @@ class WaitReadyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             log = os.path.join(td, "vncviewer.log")
             with open(log, "w", encoding="utf-8") as f:
-                f.write(" main:        Authentication with 127.0.0.1 failed.\n"
+                f.write(" AgentBridge: Listening for agent IPC on\n"
+                        "              /tmp/agent.sock\n"
+                        " CConn:       Authentication failed\n"
+                        " main:        Authentication with 127.0.0.1 failed.\n"
                         " main:        \n"
-                        " main:        No compatible connection security method is available.\n")
+                        " main:        No compatible connection security method is\n"
+                        "              available.\n")
+            self.assertEqual(
+                executor_mod._extract_viewer_log_error(log),
+                "Authentication with 127.0.0.1 failed. No compatible connection security method is available.",
+            )
             for listen in (False, True):
                 with self.subTest(listen=listen), self.assertRaisesRegex(
                     RuntimeError, "code 1.*127.0.0.1.*No compatible connection"
