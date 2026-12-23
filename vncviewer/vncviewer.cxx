@@ -211,6 +211,7 @@ static void mainloop(const char* vncserver, network::Socket* sock)
     cc = new CConn();
 #ifndef WIN32
     if (agentBridge) {
+      agentBridge->setLastError("");
       cc->setAgentBridge(agentBridge);
       agentBridge->setConnection(cc);
     }
@@ -281,8 +282,11 @@ static void mainloop(const char* vncserver, network::Socket* sock)
     }
 
 #ifndef WIN32
-    if (agentBridge)
+    if (agentBridge) {
+      if (!exitError.empty())
+        agentBridge->setLastError(exitError);
       agentBridge->setConnection(nullptr);
+    }
 #endif
     delete cc;
 

@@ -618,7 +618,11 @@ def run_agent(args: argparse.Namespace) -> int:
                 coordinator=coordinator if assistant_enabled else None,
                 legacy_clipboard_encoding=getattr(args, "legacy_clipboard_encoding", None),
             )
-            status = executor.wait_ready(timeout=15.0)
+            status = executor.wait_ready(
+                timeout=15.0,
+                viewer_proc=viewer_proc,
+                viewer_log_path=viewer_log_path,
+            )
             if listen_port is not None:
                 sandboxed = False
                 endpoint_desc = f"listen={listen_port}"
