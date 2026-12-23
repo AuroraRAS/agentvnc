@@ -199,6 +199,13 @@ bool CSecurityTight::processMsg()
       }
     }
 
+    if (chosen == nullptr && nAuthTypes == 1 &&
+        caps[0].matches(tightAuthSrp6Dual, tightVendorTight,
+                        sigTightAuthSrp6Dual))
+      throw protocol_error(_("The server only offers TightVNC primary password "
+                             "authentication (SRP6DUAL), which this viewer "
+                             "does not support."));
+
     if (chosen == nullptr)
       throw protocol_error(_("No supported Tight authentication method"));
 

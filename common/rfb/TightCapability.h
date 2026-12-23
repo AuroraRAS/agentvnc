@@ -67,6 +67,10 @@ namespace rfb {
   static const int32_t tightAuthExternal  = 130;
   static const char sigTightAuthExternal[] = "XTRNAUTH";
 
+  // TightVNC 4.x primary passwords. Recognized for diagnostics only.
+  static const int32_t tightAuthSrp6Dual = 1133;
+  static const char sigTightAuthSrp6Dual[] = "SRP6DUAL";
+
 }
 
 #endif
