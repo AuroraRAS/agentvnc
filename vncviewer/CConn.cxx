@@ -211,8 +211,14 @@ CConn::~CConn()
 void CConn::connect(const char* vncServerName, network::Socket* socket)
 {
   sock = socket;
-  if(sock == nullptr) {
-    try {
+  try {
+    if (sock != nullptr) {
+      // Use the same unbracketed IPv6 name for certificate verification
+      // as we would for an outgoing connection.
+      network::getHostAndPort(sock->getPeerEndpoint(), &serverHost, &serverPort);
+      vlog.info(_("Accepted connection from %s port %d"),
+                serverHost.c_str(), serverPort);
+    } else {
 #ifndef WIN32
       if (strchr(vncServerName, '/') != nullptr) {
         sock = new network::UnixSocket(vncServerName);
@@ -227,30 +233,12 @@ void CConn::connect(const char* vncServerName, network::Socket* socket)
         vlog.info(_("Connected to host %s port %d"),
                   serverHost.c_str(), serverPort);
       }
-    } catch (std::exception& e) {
-      vlog.error("%s", e.what());
-      abort_connection(_("Failed to connect to \"%s\":\n\n%s"),
-                       vncServerName, e.what());
-      return;
     }
-  } else {
-    const char* peer = sock->getPeerAddress();
-    if (peer != nullptr && peer[0] != '\0')
-      serverHost = peer;
-    const char* endpoint = sock->getPeerEndpoint();
-    if (endpoint != nullptr) {
-      std::string ep(endpoint);
-      size_t sep = ep.rfind("::");
-      if (sep != std::string::npos)
-        serverPort = atoi(ep.c_str() + sep + 2);
-    }
-    if (!serverHost.empty()) {
-      if (serverPort > 0)
-        vlog.info(_("Accepted connection from %s port %d"),
-                  serverHost.c_str(), serverPort);
-      else
-        vlog.info(_("Accepted connection from %s"), serverHost.c_str());
-    }
+  } catch (std::exception& e) {
+    vlog.error("%s", e.what());
+    abort_connection(_("Failed to connect to \"%s\":\n\n%s"),
+                     vncServerName, e.what());
+    return;
   }
 
   socketWatched = true;
@@ -485,7 +473,7 @@ void CConn::getUserPasswd(std::string *user, std::string *password)
   }
 
   if (headless) {
-    vlog.error(_("Authentication required in headless mode; set VNC_PASSWORD or -PasswordFile"));
+    abort_connection(_("Authentication required in headless mode; set VNC_PASSWORD or -PasswordFile"));
     throw rfb::auth_cancelled();
   }
 
@@ -656,7 +644,7 @@ bool CConn::verifyCertificate(unsigned int status,
   gnutls_free(info_datum.data);
 
   if (headless) {
-    vlog.error(_("Server TLS certificate cannot be interactively approved in headless mode"));
+    abort_connection(_("Server TLS certificate cannot be interactively approved in headless mode"));
     return false;
   }
 
@@ -893,8 +881,8 @@ bool CConn::verifyHostKey(const uint8_t* key, size_t length,
                           const char* fingerprint)
 {
   if (headless) {
-    vlog.error(_("Host key verification required in headless mode (fingerprint: %s)"),
-               fingerprint);
+    abort_connection(_("Host key verification required in headless mode (fingerprint: %s)"),
+                     fingerprint);
     return false;
   }
 

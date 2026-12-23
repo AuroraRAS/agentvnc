@@ -127,10 +127,17 @@ void abort_vncviewer(const char *error, ...)
   else {
     // We're early in the startup. Assume we can just exit().
     if (!exitError.empty()) {
-      if (headless)
-        vlog.error("%s", exitError.c_str());
-      else if (alertOnFatalError)
+      // Before the bridge starts, the agent can only observe process
+      // exit and stderr. A modal alert would leave it waiting for a socket.
+      bool showAlert = !headless && alertOnFatalError;
+#ifndef WIN32
+      if (strlen(agentSocket) > 0)
+        showAlert = false;
+#endif
+      if (showAlert)
         fl_alert("%s", exitError.c_str());
+      else
+        vlog.error("%s", exitError.c_str());
     }
     exit(EXIT_FAILURE);
   }
@@ -192,12 +199,10 @@ static void mainloop(const char* vncserver, network::Socket* sock)
     } catch (std::exception& e) {
       delete agentBridge;
       agentBridge = nullptr;
-      vlog.error("%s", e.what());
       exitError = core::format(_("Failed to start agent bridge on \"%s\":\n\n%s"),
                                (const char*)agentSocket, e.what());
       fatalError = true;
-      if (!headless && alertOnFatalError)
-        fl_alert("%s", exitError.c_str());
+      vlog.error("%s", exitError.c_str());
       return;
     }
   }

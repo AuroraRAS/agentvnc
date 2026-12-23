@@ -13,7 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import closing
+from typing import Any, ContextManager, Dict, List, Optional, Tuple
 
 from test_agent_bridge import AgentClient
 
@@ -63,6 +64,7 @@ from .executor import (
     denormalize_y,
     parse_legacy_clipboard_encoding,
     summarize_for_overlay,
+    viewer_exit_error,
 )
 from .file_search import FileSearchClient, FileSearchStoreRegistry
 from .ftp_client import (
@@ -458,6 +460,39 @@ def handle_safety_decision(
     return "ALLOW", False
 
 
+def _open_agent_socket(
+    socket_path: str,
+    viewer_proc: Optional[subprocess.Popen],
+    viewer_log_path: Optional[str],
+    listen: bool,
+) -> ContextManager[AgentClient]:
+    client = AgentClient(socket_path, timeout=15.0)
+    if viewer_proc is None:
+        return client
+
+    # A reverse listener creates its socket only after accepting a peer.
+    # Allow that wait to be indefinite, but bound startup once bind() runs.
+    deadline = None if listen else time.monotonic() + 10.0
+    while True:
+        rc = viewer_proc.poll()
+        if rc is not None:
+            raise viewer_exit_error(rc, viewer_log_path)
+        if os.path.exists(socket_path):
+            if deadline is None:
+                deadline = time.monotonic() + 10.0
+            try:
+                client.connect()
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+                # bind(), chmod() and listen() are separate steps. The
+                # socket can also disappear during a fast handshake failure.
+                client.close()
+            else:
+                return closing(client)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for AgentSocket at {socket_path}")
+        time.sleep(0.1)
+
+
 def run_agent(args: argparse.Namespace) -> int:
     environment = getattr(args, "environment", DEFAULT_COMPUTER_USE_ENVIRONMENT)
     predefined_actions = PREDEFINED_FUNCTIONS_BY_ENVIRONMENT[environment]
@@ -595,23 +630,13 @@ def run_agent(args: argparse.Namespace) -> int:
             mode_label = "collaborative windowed" if args.collaborate else ("windowed" if windowed else "headless")
             print(f"Starting {mode_label} vncviewer {target} (socket={socket_path})")
             viewer_proc = subprocess.Popen(cmd, env=env, stdout=viewer_log, stderr=subprocess.STDOUT)
-            deadline = time.monotonic() + 10.0
-            # In listen mode the viewer creates AgentSocket after accepting a server.
-            while listen_port is not None or time.monotonic() < deadline:
-                if os.path.exists(socket_path):
-                    break
-                if viewer_proc.poll() is not None:
-                    raise RuntimeError(f"vncviewer exited prematurely with code {viewer_proc.returncode}; see {viewer_log_path}")
-                time.sleep(0.1)
-            if not os.path.exists(socket_path):
-                raise TimeoutError(f"Timed out waiting for AgentSocket at {socket_path}")
 
         raw_base_thinking = str(getattr(args, "thinking_level", "low") or "low")
         base_thinking_level: Optional[str] = None if raw_base_thinking == "default" else raw_base_thinking
         raw_rec_thinking = str(getattr(args, "recovery_thinking_level", "high") or "high")
         recovery_thinking_level: Optional[str] = None if raw_rec_thinking == "off" else raw_rec_thinking
 
-        with AgentClient(socket_path, timeout=15.0) as vnc_client:
+        with _open_agent_socket(socket_path, viewer_proc, viewer_log_path, listen_port is not None) as vnc_client:
             executor = VncDesktopExecutor(
                 vnc_client,
                 workspace=workspace,
