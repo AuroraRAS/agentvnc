@@ -177,7 +177,10 @@ bool CSecurityTight::processMsg()
 
     for (uint32_t i = 0; i < nAuthTypes && chosen == nullptr; i++) {
       const TightCapability& cap = caps[i];
-      if (cap.matches(tightAuthNone, tightVendorStandard, sigTightAuthNone) &&
+      // TightVNC 4.x advertises Tight None authentication (code 1, vendor STDV)
+      // with signature "VNCAUTH_" instead of "NOAUTH__".
+      if ((cap.matches(tightAuthNone, tightVendorStandard, sigTightAuthNone) ||
+           cap.matches(tightAuthNone, tightVendorStandard, sigTightAuthVnc)) &&
           isSubAuthAllowed(secTypeNone)) {
         chosenCode = cap.code;
         chosen = new CSecurityNone(cc);
