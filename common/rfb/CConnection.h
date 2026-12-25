@@ -116,6 +116,15 @@ namespace rfb {
     // clipboard via handleClipboardRequest().
     void sendClipboardData(const char* data);
 
+    // Chat is independent of the clipboard and file transfer. Text passed
+    // to and from the application is UTF-8 without a line terminator.
+    enum class ChatMode { Off, Auto, Ultra, RealVNC };
+    bool chatAvailable() const;
+    bool legacyRealVNCChat() const { return realChat && !realChat2; }
+    void openChat();
+    void closeChat();
+    void sendChat(const std::string& text);
+
     // sendKeyPress()/sendKeyRelease() send keyboard events to the
     // server
     void sendKeyPress(int systemKeyCode, uint32_t keyCode, uint32_t keySym);
@@ -269,6 +278,8 @@ namespace rfb {
                          const std::vector<TightCapability>& encodings) override;
     void supportedMessages(const uint8_t client2server[32],
                            const uint8_t server2client[32]) override;
+    void ultraChat(uint32_t length, const uint8_t* data) override;
+    void ultraServerState(uint32_t state, uint32_t value) override;
 
     void tight13FileListData(uint8_t flags,
                              const std::vector<FileEntry>& entries) override;
@@ -315,6 +326,10 @@ namespace rfb {
     // sure the pixel buffer has been updated once this call returns.
     virtual void resizeFramebuffer();
 
+    // The peer may open or close its chat window independently of ours.
+    virtual void handleChatState(bool /*open*/) {}
+    virtual void handleChatMessage(const std::string& /*text*/) {}
+
     // handleClipboardRequest() is called whenever the server requests
     // the client to send over its clipboard data. It will only be
     // called after the client has first announced a clipboard change
@@ -358,6 +373,9 @@ namespace rfb {
     ModifiablePixelBuffer* getFramebuffer() { return framebuffer; }
 
   protected:
+    ChatMode chatMode = ChatMode::Off;
+    bool chatReadOnly = false;
+
     // Optional capabilities that a subclass is expected to set to true
     // if supported
     bool supportsLocalCursor;
@@ -377,6 +395,9 @@ namespace rfb {
     bool processInitMsg();
     bool processRealVNCMsg();
     void readRealVNCMsg(rdr::InStream* input);
+    bool useUltraChat() const;
+    bool useRealChat() const;
+    void readRealVNCChat(rdr::InStream* input, bool legacy);
     void throwAuthError();
     void securityCompleted();
 
@@ -387,6 +408,12 @@ namespace rfb {
     std::vector<uint8_t> realVNCMessage;
     rdr::InStream* rectStream = nullptr;
     bool realVNCUpdating = false;
+    bool realVNCFileTransfer = false;
+    bool realChat = false;
+    bool realChat2 = false;
+    bool ultraChatSupported = false;
+    bool unicodeChat = false;
+    bool chatOpen = false;
     rdr::InStream* is;
     rdr::OutStream* os;
     CMsgReader* reader_;

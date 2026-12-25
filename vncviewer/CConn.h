@@ -29,6 +29,7 @@
 namespace network { class Socket; }
 
 class AudioOutput;
+class ChatDialog;
 class DesktopWindow;
 #ifndef WIN32
 class FtpEventLoop;
@@ -46,13 +47,17 @@ public:
 
   std::string connectionInfo();
 
+  void showChat();
+  bool canShowChat() const { return chat || chatAvailable(); }
+  bool hasUnreadChat() const { return unreadChat; }
+  void flushOutput();
+
 #ifndef WIN32
   bool startFtpServer(std::string* errorMsg=nullptr);
   void stopFtpServer();
   void updateFtpServer();
   bool isFtpServerRunning() const;
   std::string ftpServerUrl() const;
-  void flushOutput();
   bool isOutputCongested() const;
 #endif
 
@@ -100,6 +105,9 @@ protected:
   void handleClipboardAnnounce(bool available) override;
   void handleClipboardData(const char* data) override;
 
+  void handleChatState(bool open) override;
+  void handleChatMessage(const std::string& text) override;
+
   void handleAudioBegin() override;
   void handleAudioEnd() override;
   void handleAudioData(const uint8_t* data, size_t length) override;
@@ -124,6 +132,8 @@ private:
   core::MethodTimer<CConn> msgTimer;
 
   DesktopWindow *desktop;
+  ChatDialog *chat = nullptr;
+  bool unreadChat = false;
 
   AudioOutput *audioOutput;
 

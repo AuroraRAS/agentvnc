@@ -76,6 +76,8 @@ namespace rfb {
     bool readQEMUServerMessage();
 
     bool readUltraFileTransfer();
+    bool readUltraChat();
+    bool readUltraServerState();
     bool readTight13FileListData();
     bool readTight13FileDownloadData();
     bool readTight13FileUploadCancel();

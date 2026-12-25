@@ -66,6 +66,7 @@ extern core::BoolParameter remoteResize;
 
 extern core::BoolParameter listenMode;
 
+extern core::EnumParameter chatProtocol;
 extern core::BoolParameter viewOnly;
 extern core::BoolParameter shared;
 

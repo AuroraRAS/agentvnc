@@ -55,6 +55,10 @@ add_executable(emulatemb emulatemb.cxx ../../vncviewer/EmulateMB.cxx)
 target_link_libraries(emulatemb PRIVATE core GTest::gtest_main)
 gtest_discover_tests(emulatemb)
 
+add_executable(chat chat.cxx)
+target_link_libraries(chat PRIVATE rfbclient GTest::gtest_main)
+gtest_discover_tests(chat)
+
 add_executable(filetransfer filetransfer.cxx)
 target_link_libraries(filetransfer PRIVATE rfbclient ${ZLIB_LIBRARIES} GTest::gtest_main)
 gtest_discover_tests(filetransfer)

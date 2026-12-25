@@ -201,6 +201,11 @@ core::BoolParameter
          _("Don't disconnect other viewers upon connection"),
          false);
 
+core::EnumParameter
+  chatProtocol("ChatProtocol",
+               _("Protocol for remote notes (Auto, Ultra, RealVNC, Off)"),
+               {"Auto", "Ultra", "RealVNC", "Off"}, "Auto");
+
 #ifdef HAVE_AUDIO
 core::BoolParameter
   playAudio("Audio",

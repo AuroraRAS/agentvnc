@@ -36,6 +36,7 @@
 #include <rfb/fenceTypes.h>
 #include <rfb/qemuTypes.h>
 #include <rfb/screenTypes.h>
+#include <rfb/msgTypes.h>
 #include <rfb/CMsgReader.h>
 #include <rfb/CMsgWriter.h>
 #include <rfb/CSecurity.h>
@@ -215,7 +216,16 @@ bool CConnection::processVersionMsg()
   vlog.info(_("Server supports RFB protocol version %d.%d"),
             server.majorVersion, server.minorVersion);
 
-  // File Manager needs framed RFB from the start of the session.
+  // Decide which extensions to request before replacing the server banner
+  // with the negotiated version. Both RealVNC features need framed RFB.
+  realVNCFileTransfer = supportsFileTransfer && fileTransfer.useRealVNC();
+  // Older UltraVNC versions used a distinct banner instead of offering
+  // the Ultra security type.
+  if (majorVersion == 3 &&
+      (minorVersion == 4 || minorVersion == 6 || minorVersion == 14 ||
+       minorVersion == 16 || minorVersion == 18))
+    ultraChatSupported = true;
+
   if (server.beforeVersion(3,3)) {
     vlog.error(_("Server gave unsupported RFB protocol version %d.%d"),
                server.majorVersion, server.minorVersion);
@@ -225,7 +235,11 @@ bool CConnection::processVersionMsg()
       server.majorVersion, server.minorVersion));
   } else if (server.beforeVersion(3,7)) {
     server.setVersion(3,3);
-  } else if (supportsFileTransfer && fileTransfer.useRealVNC()) {
+  } else if (realVNCFileTransfer ||
+             (chatMode == ChatMode::Auto &&
+              (!supportsFileTransfer || !fileTransfer.requiresRFB3()) &&
+              (server.isVersion(4, 1) || server.isVersion(5, 0))) ||
+             (chatMode == ChatMode::RealVNC && !server.beforeVersion(4, 1))) {
     server.setVersion(4, 1);
   } else if (server.afterVersion(3,8)) {
     server.setVersion(3,8);
@@ -304,6 +318,10 @@ bool CConnection::processSecurityTypesMsg()
         continue;
       if (serverSecType == secTypeTight)
         serverOffersTight = true;
+      // UltraVNC advertises its identity in the security list. This
+      // doesn't require selecting a different authentication scheme.
+      if (serverSecType == secTypeUltra)
+        ultraChatSupported = true;
 
       /*
        * Use the first type sent by server which matches client's type.
@@ -434,12 +452,23 @@ void CConnection::securityCompleted()
   state_ = RFBSTATE_INITIALISATION;
   server.tightEnabled = (csecurity->getType() == secTypeTight);
   vlog.debug("Authentication success!");
+  if (realVNCFileTransfer) {
+    writer_->writeRealVNCEnable("CFops");
+    writer_->writeRealVNCEnable("FileTransfer");
+  }
+  if (useRealChat()) {
+    writer_->writeRealVNCEnable("Chat");
+    writer_->writeRealVNCEnable("Chat2");
+  }
   writer_->writeClientInit(shared);
 }
 
 void CConnection::close()
 {
   state_ = RFBSTATE_CLOSING;
+  realChat = realChat2 = false;
+  ultraChatSupported = unicodeChat = false;
+  chatOpen = false;
   fileTransfer.reset();
 
   /*
@@ -592,7 +621,8 @@ void CConnection::serverInit(int width, int height,
   assert(framebuffer->width() == server.width());
   assert(framebuffer->height() == server.height());
 
-  fileTransfer.onServerInit();
+  if (!server.isVersion(4, 1) || realVNCFileTransfer)
+    fileTransfer.onServerInit();
 
   // We want to make sure we call SetEncodings at least once
   encodingChange = true;
@@ -1202,9 +1232,14 @@ void CConnection::updateEncodings()
   encodings.push_back(pseudoEncodingFence);
   encodings.push_back(pseudoEncodingQEMUKeyEvent);
   encodings.push_back(pseudoEncodingExtendedMouseButtons);
-  if (supportsFileTransfer) {
+  if (supportsFileTransfer)
     encodings.push_back(pseudoEncodingFTProtocolVersion);
+  if (supportsFileTransfer || useUltraChat())
     encodings.push_back(pseudoEncodingSupportedMessages);
+  if (useUltraChat()) {
+    // UltraVNC sends the Unicode acknowledgement as it reads the list.
+    encodings.push_back(pseudoEncodingServerState);
+    encodings.push_back(pseudoEncodingUnicodeTextChat);
   }
 
   if (Decoder::supported(preferredEncoding)) {
@@ -1243,7 +1278,10 @@ void CConnection::serverTightCaps(const std::vector<TightCapability>& serverMsgs
 void CConnection::supportedMessages(const uint8_t client2server[32],
                                     const uint8_t server2client[32])
 {
-  fileTransfer.onSupportedMessages(client2server, server2client);
+  if (client2server[msgTypeTextChat / 8] & (1 << (msgTypeTextChat % 8)))
+    ultraChatSupported = true;
+  if (supportsFileTransfer)
+    fileTransfer.onSupportedMessages(client2server, server2client);
 }
 
 void CConnection::tight13FileListData(uint8_t flags,
@@ -1348,6 +1386,8 @@ void CConnection::ultraFileTransferMessage(uint8_t contentType,
                                            const uint8_t* payload,
                                            size_t length)
 {
+  if (contentType == ultraFileTransferProtocolVersion)
+    ultraChatSupported = true;
   fileTransfer.onUltraFileTransferMessage(contentType, contentParam,
                                           size, sizeH, payload, length);
 }

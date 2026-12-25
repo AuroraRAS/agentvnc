@@ -49,6 +49,7 @@ namespace rfb {
     virtual ~CMsgWriter();
 
     void writeClientInit(bool shared);
+    void writeRealVNCEnable(const char* name);
     void writeRealVNCSync(uint32_t id);
     void writeRealVNCFileMessage(const char* name, const uint8_t* data,
                                  size_t length);
@@ -67,6 +68,11 @@ namespace rfb {
     void writePointerEvent(const core::Point& pos, uint16_t buttonMask);
 
     void writeClientCutText(const char* str);
+
+    void writeUltraChatOpen(bool open);
+    void writeUltraChat(const std::string& text);
+    void writeRealVNCChatOpen();
+    void writeRealVNCChat(const std::string& text, bool legacy);
 
     void writeClipboardCaps(uint32_t caps, const uint32_t* lengths);
     void writeClipboardRequest(uint32_t flags);
@@ -119,6 +125,7 @@ namespace rfb {
 
   protected:
     void startMsg(int type);
+    void startRealVNCExtension(const char* extension, const char* name = nullptr);
     void endMsg();
 
     ServerParams* server;

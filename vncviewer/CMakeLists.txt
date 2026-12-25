@@ -14,6 +14,7 @@ add_executable(vncviewer
   AuthDialog.cxx
   BaseTouchHandler.cxx
   CConn.cxx
+  ChatDialog.cxx
   DesktopWindow.cxx
   EmulateMB.cxx
   ServerDialog.cxx
