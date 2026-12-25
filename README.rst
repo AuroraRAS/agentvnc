@@ -38,7 +38,7 @@ TigerVNC ``master`` branch, ensuring that no fixes from upstream are missed.
 AgentVNC Features and Usage
 ===========================
 
-Compared to upstream TigerVNC, AgentVNC adds five main feature sets across
+Compared to upstream TigerVNC, AgentVNC adds six main feature sets across
 ``vncviewer``, its supporting Python tools in ``tools/``, and the
 ``scrcpyvncserver`` and ``rdpvncserver`` servers.
 
@@ -46,11 +46,13 @@ Compared to upstream TigerVNC, AgentVNC adds five main feature sets across
    and human-agent collaborative takeover.
 2. Automatic HiDPI scaling for the viewer interface and independent integer
    scaling (``1x`` to ``8x``) for the remote desktop.
-3. An embedded FTP server bridge that exposes RFB file transfer extensions
-   (TightVNC 2.x, TightVNC 1.3.x, and UltraVNC) over standard FTP.
-4. ``scrcpyvncserver`` - a zero-transcoding VNC server bridging Android
+3. `VNC Notes`_ for exchanging messages with people on the remote desktop
+   through UltraVNC or RealVNC chat.
+4. An embedded FTP server bridge that exposes RFB file transfer extensions
+   (TightVNC 2.x, TightVNC 1.3.x, UltraVNC, and RealVNC) over standard FTP.
+5. ``scrcpyvncserver`` - a zero-transcoding VNC server bridging Android
    ``scrcpy-server`` H.264 streams over ADB to RFB Open H.264 viewers.
-5. ``rdpvncserver`` - an RDP-to-VNC bridge that exposes an RDP desktop to
+6. ``rdpvncserver`` - an RDP-to-VNC bridge that exposes an RDP desktop to
    VNC viewers.
 
 
@@ -60,7 +62,7 @@ Agent IPC Bridge, Headless Mode, and Collaborative Control
 On Unix platforms (Linux and macOS), ``vncviewer`` can expose a local Unix
 domain socket IPC bridge for external automation and AI desktop agents, run
 entirely without a display server in headless mode, render a real-time action
-overlay, and let a human operator take over or send notes at any time.
+overlay, and let a human operator take over or send notes to the agent.
 
 Agent Viewer Options
 ~~~~~~~~~~~~~~~~~~~~
@@ -381,6 +383,39 @@ explicit initial size in remote framebuffer pixels.
 Example::
 
   vncviewer -ScaleFactor 2 localhost:5900
+
+
+VNC Notes
+---------
+
+In the graphical viewer, press ``Ctrl+Alt+C`` or choose **VNC notes...** from
+the viewer menu (``Ctrl+Alt+M``).  Type a note and press **Enter** or click
+**Send**.  With ``-ViewOnly``, you can read notes but cannot send them.
+
+VNC notes work without ``-AgentSocket`` or ``-FtpServer``.  If you use the
+agent bridge, **Send note to agent...** (``Ctrl+Alt+N``) sends a separate
+message to the local AI agent.  All shortcuts shown here use the default
+``-ShortcutModifiers``.
+
+UltraVNC TextChat and RealVNC Chat2 display replies in the notes window.
+If the window is closed, the viewer shows a notification and marks the menu
+item **VNC notes (new)...**.  The viewer keeps a limited history in memory
+until you disconnect.
+
+Legacy RealVNC Chat displays replies on the shared desktop, where other
+connected users may see them.  For older UltraVNC servers without Unicode
+chat support, the viewer sends notes in Latin-1.
+
+Set ``-ChatProtocol`` before connecting to control how the viewer detects
+chat support.
+
+* ``Auto`` (default) detects UltraVNC.  For servers advertising RFB 4.1 or
+  5.0, the viewer negotiates RFB 4.1 and requests RealVNC Chat and Chat2.
+* ``Ultra`` enables TextChat on a known UltraVNC server that does not
+  advertise it.
+* ``RealVNC`` requests RFB 4.1 even when the server advertises a newer
+  version.  The server must enable Chat or Chat2.
+* ``Off`` disables VNC notes.
 
 
 Embedded FTP Server Bridge (RFB File Transfer)
