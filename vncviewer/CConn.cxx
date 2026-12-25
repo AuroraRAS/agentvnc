@@ -83,6 +83,7 @@
 #include "AudioOutput.h"
 #include "AuthDialog.h"
 #include "CConn.h"
+#include "ChatDialog.h"
 #ifndef WIN32
 #include "FtpServer.h"
 #endif
@@ -341,6 +342,13 @@ CConn::CConn()
   supportsCursorPosition = true;
   supportsDesktopResize = true;
   supportsLEDState = true;
+  chatReadOnly = ::viewOnly;
+  if (chatProtocol == "Auto")
+    chatMode = ChatMode::Auto;
+  else if (chatProtocol == "Ultra")
+    chatMode = ChatMode::Ultra;
+  else if (chatProtocol == "RealVNC")
+    chatMode = ChatMode::RealVNC;
 #ifndef WIN32
   supportsFileTransfer = true;
   preferTightForFileTransfer = ::ftpServer;
@@ -408,6 +416,7 @@ CConn::~CConn()
     Fl::remove_timeout(handleUpdateTimeout, this);
   }
 
+  delete chat;
   if (desktop)
     delete desktop;
 
@@ -1342,6 +1351,40 @@ void CConn::handleClipboardData(const char* data)
     desktop->handleClipboardData(data);
 }
 
+void CConn::showChat()
+{
+  if (!desktop || !canShowChat())
+    return;
+  if (!chat)
+    chat = new ChatDialog(this);
+  unreadChat = false;
+  chat->show();
+}
+
+void CConn::handleChatState(bool open)
+{
+  if (!desktop)
+    return;
+  if (chat)
+    chat->updateControls();
+  if (open && (!chat || !chat->shown()))
+    desktop->showOverlayMessage(
+      _("Remote chat opened. Choose VNC notes from the menu."));
+}
+
+void CConn::handleChatMessage(const std::string& text)
+{
+  if (!desktop)
+    return;
+  if (!chat)
+    chat = new ChatDialog(this);
+  chat->append(false, text);
+  if (!chat->shown()) {
+    unreadChat = true;
+    desktop->showOverlayMessage(_("New note. Choose VNC notes from the menu."));
+  }
+}
+
 void CConn::handleAudioBegin()
 {
   if (audioOutput == nullptr)
@@ -1497,6 +1540,9 @@ void CConn::handleOptions(void *data)
   self->updateCompressLevel();
   self->updateQualityLevel();
   self->updatePixelFormat();
+  self->chatReadOnly = ::viewOnly;
+  if (self->chat)
+    self->chat->updateControls();
 #ifndef WIN32
   self->updateFtpServer();
 #endif
@@ -1947,6 +1993,7 @@ std::string CConn::ftpServerUrl() const
     return "";
   return ftpServer->url();
 }
+#endif
 
 void CConn::flushOutput()
 {
@@ -1962,6 +2009,7 @@ void CConn::flushOutput()
   }
 }
 
+#ifndef WIN32
 bool CConn::isOutputCongested() const
 {
   if (sock == nullptr)

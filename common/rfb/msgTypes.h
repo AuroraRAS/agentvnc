@@ -35,6 +35,8 @@ namespace rfb {
   const int msgTypeBell = 2;
   const int msgTypeServerCutText = 3;
   const int msgTypeFileTransfer = 7;
+  const int msgTypeTextChat = 11; // bidirectional
+  const int msgTypeServerState = 173;
 
   const int msgTypeTightFileListData = 130;
   const int msgTypeTightFileDownloadData = 131;

@@ -57,16 +57,8 @@ CMsgWriter::~CMsgWriter()
 
 void CMsgWriter::writeClientInit(bool shared)
 {
-  if (server->isVersion(4, 1)) {
-    for (const char* name : {"CFops", "FileTransfer"}) {
-      startMsg(rfb4EnableExtension);
-      os->writeU8(strlen(name));
-      os->writeBytes((const uint8_t*)name, strlen(name));
-      os->writeU8(1);
-      endMsg();
-    }
+  if (server->isVersion(4, 1))
     startMsg(rfb4Init);
-  }
   os->writeU8(shared);
   endMsg();
 }
@@ -821,22 +813,39 @@ void CMsgWriter::writeRealVNCSync(uint32_t id)
   endMsg();
 }
 
-void CMsgWriter::writeRealVNCFileMessage(const char* name, const uint8_t* data,
-                                         size_t length)
+void CMsgWriter::writeRealVNCEnable(const char* name)
 {
-  if (!server->isVersion(4, 1) || (name && strlen(name) > 255))
+  if (!server->isVersion(4, 1) || strlen(name) > 255)
+    throw std::logic_error("Invalid RealVNC extension name");
+
+  startMsg(rfb4EnableExtension);
+  os->writeU8(strlen(name));
+  os->writeBytes((const uint8_t*)name, strlen(name));
+  os->writeU8(1);
+  endMsg();
+}
+
+void CMsgWriter::startRealVNCExtension(const char* extension, const char* name)
+{
+  if (!server->isVersion(4, 1) || strlen(extension) > 255 ||
+      (name && strlen(name) > 255))
     throw std::logic_error("Invalid RealVNC extension message");
 
   startMsg(rfb4Extension);
-  // Fops has named operations. Legacy FileTransfer uses a numeric
-  // opcode at the start of the payload instead.
-  const char* extension = name ? "SFops" : "FileTransfer";
   os->writeU8(strlen(extension));
   os->writeBytes((const uint8_t*)extension, strlen(extension));
   if (name) {
     os->writeU8(strlen(name));
     os->writeBytes((const uint8_t*)name, strlen(name));
   }
+}
+
+void CMsgWriter::writeRealVNCFileMessage(const char* name, const uint8_t* data,
+                                         size_t length)
+{
+  // Fops has named operations. Legacy FileTransfer uses a numeric
+  // opcode at the start of the payload instead.
+  startRealVNCExtension(name ? "SFops" : "FileTransfer", name);
   if (length)
     os->writeBytes(data, length);
   endMsg();

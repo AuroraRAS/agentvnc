@@ -86,7 +86,7 @@ static core::LogWriter vlog("Viewport");
 
 // Menu constants
 
-enum { ID_DISCONNECT, ID_FULLSCREEN, ID_MINIMIZE, ID_RESIZE,
+enum { ID_DISCONNECT, ID_FULLSCREEN, ID_MINIMIZE, ID_RESIZE, ID_CHAT,
        ID_CTRL, ID_ALT, ID_CTRLALTDEL,
        ID_REFRESH, ID_FTPSERVER, ID_PAUSE_AGENT, ID_AGENT_OVERLAY,
        ID_AGENT_COLLABORATE, ID_AGENT_NOTE,
@@ -918,6 +918,8 @@ void Viewport::handleKeyPress(int systemKeyCode,
         case XK_space:
         case XK_G:
         case XK_g:
+        case XK_C:
+        case XK_c:
         case XK_M:
         case XK_m:
         case XK_KP_Enter:
@@ -988,6 +990,10 @@ void Viewport::handleKeyPress(int systemKeyCode,
       case XK_G:
       case XK_g:
         ((DesktopWindow*)window())->grabKeyboard();
+        break;
+      case XK_C:
+      case XK_c:
+        cc->showChat();
         break;
       case XK_M:
       case XK_m:
@@ -1163,6 +1169,12 @@ void Viewport::initContextMenu()
   fltk_menu_add(contextMenu, C_("ContextMenu|", "Send Ctrl-Alt-&Del"),
                 0, nullptr, (void*)ID_CTRLALTDEL, FL_MENU_DIVIDER);
 
+  fltk_menu_add(contextMenu, cc->hasUnreadChat() ?
+                C_("ContextMenu|", "&VNC notes (new)...") :
+                C_("ContextMenu|", "&VNC notes..."),
+                0, nullptr, (void*)ID_CHAT,
+                cc->canShowChat() ? 0 : FL_MENU_INACTIVE);
+
   fltk_menu_add(contextMenu, C_("ContextMenu|", "&Refresh screen"),
                 0, nullptr, (void*)ID_REFRESH, FL_MENU_DIVIDER);
 
@@ -1270,6 +1282,9 @@ void Viewport::popupContextMenu()
     sendKeyRelease(FAKE_DEL_KEY_CODE);
     sendKeyRelease(FAKE_ALT_KEY_CODE);
     sendKeyRelease(FAKE_CTRL_KEY_CODE);
+    break;
+  case ID_CHAT:
+    cc->showChat();
     break;
   case ID_REFRESH:
     cc->refreshFramebuffer();

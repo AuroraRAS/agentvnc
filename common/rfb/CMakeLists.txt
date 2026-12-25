@@ -58,6 +58,7 @@ add_library(rfbclient STATIC
   CConnection.cxx
   CMsgReader.cxx
   CMsgWriter.cxx
+  Chat.cxx
   CSecurityPlain.cxx
   CSecurityStack.cxx
   CSecurityTight.cxx

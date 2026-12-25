@@ -67,6 +67,7 @@ extern core::IntParameter scaleFactor;
 
 extern core::BoolParameter listenMode;
 
+extern core::EnumParameter chatProtocol;
 extern core::BoolParameter viewOnly;
 extern core::BoolParameter shared;
 extern core::BoolParameter headless;

@@ -485,6 +485,12 @@ bool CMsgReader::readMsg()
     case msgTypeFileTransfer:
       ret = readUltraFileTransfer();
       break;
+    case msgTypeTextChat:
+      ret = readUltraChat();
+      break;
+    case msgTypeServerState:
+      ret = readUltraServerState();
+      break;
     case msgTypeTightFileListData:
       ret = readTight13FileListData();
       break;

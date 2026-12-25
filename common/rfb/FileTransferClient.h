@@ -76,6 +76,11 @@ namespace rfb {
     // Only opt in at connection time. Framed RFB changes the entire session.
     void setAutoDetectRealVNC(bool enabled) { autoDetectRealVNC_ = enabled; }
     bool useRealVNC() const;
+    bool requiresRFB3() const {
+      return preferredProtocol_ == FileTransferProtocol::Tight13 ||
+             preferredProtocol_ == FileTransferProtocol::Tight2 ||
+             preferredProtocol_ == FileTransferProtocol::Ultra;
+    }
     bool needsDownloadRequests() const {
       return caps_.protocol == FileTransferProtocol::Tight2 ||
              caps_.protocol == FileTransferProtocol::RealVNC;

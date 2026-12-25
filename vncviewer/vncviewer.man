@@ -107,10 +107,25 @@ Opens a popup menu that can perform various extra actions, such as
 quitting the viewer or opening the options dialog.
 .
 .TP
+Ctrl+Alt+C
+Opens \fBVNC notes\fP on servers that support chat. This is also available
+from the popup menu. Type a note and press Enter to send it.
+.
+.TP
 Ctrl+Alt+Space
 Temporarily bypasses the keyboard shortcuts, allowing the same key
 combinations to be sent to the remote session.
 .
+
+.SH VNC NOTES
+New notes are marked in the popup menu when the notes window is closed.
+The viewer keeps a limited history in memory until the connection ends.
+In view-only mode you can read notes but cannot send them.
+.PP
+UltraVNC TextChat and RealVNC Chat2 support replies in the notes window.
+With legacy RealVNC Chat, the server displays replies on the shared desktop.
+Other people connected to the desktop may see the conversation.
+Older UltraVNC servers without Unicode chat support use Latin-1 in the viewer.
 
 .SH FULL-SCREEN MODE
 A full-screen mode is supported.  This is particularly useful when connecting
@@ -153,6 +168,17 @@ subsequent connections. Default is on.
 Use automatic selection of encoding and pixel format (default is on).  Normally
 the viewer tests the speed of the connection to the server and chooses the
 encoding and pixel format appropriately.  Turn it off with \fB-AutoSelect=0\fP.
+.
+.TP
+.B \-ChatProtocol \fIprotocol\fP
+Select the protocol for VNC notes before connecting. The default, \fBAuto\fP,
+detects UltraVNC and requests the Chat and Chat2 extensions on servers
+advertising RFB 4.1 or 5.0. This uses framed RFB 4.1 even when the FTP
+bridge is off. The server must enable a chat extension.
+.IP
+Use \fBUltra\fP for a known TextChat server that does not advertise support,
+or \fBRealVNC\fP to request RFB 4.1 on newer RealVNC servers as well.
+Use \fBOff\fP to disable notes and their protocol negotiation.
 .
 .TP
 .B \-CompressLevel \fIlevel\fP

@@ -100,6 +100,8 @@ namespace rfb {
                                  const std::vector<TightCapability>& /*encodings*/) {}
     virtual void supportedMessages(const uint8_t /*client2server*/[32],
                                    const uint8_t /*server2client*/[32]) {}
+    virtual void ultraChat(uint32_t /*length*/, const uint8_t* /*data*/) {}
+    virtual void ultraServerState(uint32_t /*state*/, uint32_t /*value*/) {}
 
     virtual void tight13FileListData(uint8_t /*flags*/,
                                      const std::vector<FileEntry>& /*entries*/) {}

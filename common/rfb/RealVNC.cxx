@@ -94,14 +94,29 @@ void CConnection::readRealVNCMsg(rdr::InStream* input)
       if (input->avail() != 1)
         throw protocol_error("Invalid RealVNC extension announcement");
       bool enabled = input->readU8() != 0;
-      if (name == "SFops")
+      if (useRealChat() && (name == "Chat" || name == "Chat2")) {
+        bool& supported = name == "Chat" ? realChat : realChat2;
+        if (supported != enabled) {
+          supported = enabled;
+          chatOpen = false;
+          if (state_ == RFBSTATE_NORMAL)
+            handleChatState(false);
+        }
+      } else if (realVNCFileTransfer && name == "SFops")
         fileTransfer.onRealVNCEnabled(enabled);
-      else if (name == "FileTransfer")
+      else if (realVNCFileTransfer && name == "FileTransfer")
         fileTransfer.onRealVNCLegacyEnabled(enabled);
-    } else if (name == "CFops" && state_ == RFBSTATE_NORMAL) {
-      fileTransfer.onRealVNCMessage(readName(input), input);
-    } else if (name == "FileTransfer" && state_ == RFBSTATE_NORMAL) {
-      fileTransfer.onRealVNCLegacyMessage(input);
+    } else if (state_ == RFBSTATE_NORMAL) {
+      if (realChat2 && name == "Chat2") {
+        if (readName(input) == "ServerMsg")
+          readRealVNCChat(input, false);
+      } else if (legacyRealVNCChat() && name == "Chat") {
+        readRealVNCChat(input, true);
+      } else if (realVNCFileTransfer && name == "CFops") {
+        fileTransfer.onRealVNCMessage(readName(input), input);
+      } else if (realVNCFileTransfer && name == "FileTransfer") {
+        fileTransfer.onRealVNCLegacyMessage(input);
+      }
     }
     // Other extensions have independent, self-contained payloads.
     return;
